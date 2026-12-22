@@ -1,0 +1,110 @@
+[workspace]
+members = ["crates/yubikit", "crates/yubikit-pyo3", "crates/ykman", "crates/ykman-cli", "crates/ykman-svc"]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.89"
+license = "Apache-2.0"
+repository = "https://github.com/Yubico/yubikey-manager"
+
+[workspace.dependencies]
+# Internal crates
+yubikit = { version = "1.0.0-beta.1.dev.0", path = "crates/yubikit", default-features = false }
+ykman = { version = "1.0.0-beta.1.dev.0", path = "crates/ykman", default-features = false }
+
+# Cryptography
+aes = "0.9.4"
+aes-gcm = "0.11"
+cbc = { version = "0.2", features = ["alloc"] }
+cipher = "0.5"
+cmac = "0.8"
+des = "0.9"
+ecdsa = "0.17"
+ed25519-dalek = "3"
+elliptic-curve = { version = "0.14.3", features = ["sec1"] }
+hkdf = "0.13"
+hmac = "0.13"
+k256 = { version = "0.14", features = ["ecdsa"] }
+p256 = { version = "0.14", features = ["ecdh", "ecdsa"] }
+p384 = { version = "0.14", features = ["ecdh", "ecdsa"] }
+pbkdf2 = { version = "0.13", features = ["hmac"] }
+pkcs8 = { version = "0.11", features = ["encryption", "pem"] }
+rsa = { version = "0.10", features = ["pkcs1v15"] }
+sha1 = { version = "0.11", features = ["oid"] }
+sha2 = { version = "0.11", features = ["oid"] }
+sha3 = "0.12"
+shake = "0.1"
+signature = { version = "3", features = ["alloc"] }
+subtle = "2"
+x25519-dalek = { version = "3", features = ["static_secrets"] }
+zeroize = { version = "1", features = ["derive"] }
+
+# Serialization
+base32 = "0.5"
+base64 = "0.22"
+hex = "0.4"
+quick-xml = "0.42"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Utilities
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+clap_complete = { version = "4" }
+ctrlc = "3.5"
+dirs = "7"
+fernet = { version = "0.2", default-features = false, features = ["rustcrypto"] }
+flate2 = "1"
+getrandom = "0.4"
+jiff = "1"
+log = "0.4"
+thiserror = "2"
+x509-cert = { version = "0.3", features = ["builder", "pem"] }
+
+# Hardware
+hidapi = { version = "2", default-features = false }
+pcsc = "2"
+udev = "0.9"
+libc = "0.2"
+core-foundation-sys = "0.8"
+
+# Keyring
+keyring-core = "1"
+apple-native-keyring-store = { version = "1", features = ["keychain"] }
+dbus-secret-service-keyring-store = { version = "1", features = ["crypto-rust"] }
+windows-native-keyring-store = "1"
+
+# Platform
+windows = "0.101"
+windows-service = "0.8"
+windows-sys = "0.101"
+
+# Python
+pyo3 = { version = "0.30", features = ["extension-module"] }
+
+# CLI
+p12-keystore = "0.4"
+rpassword = "7"
+terminal_size = "0.4"
+
+# Testing
+assert_cmd = "2"
+ml-dsa = "0.1"
+ml-kem = "0.3"
+predicates = "3"
+portable-pty = "0.9"
+rstest = "0.29"
+
+tempfile = "3"
+
+# Build
+winresource = "0.1"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+too_many_arguments = "allow"
+type_complexity = "allow"
+undocumented_unsafe_blocks = "deny"
