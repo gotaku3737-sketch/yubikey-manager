@@ -180,88 +180,104 @@ pub fn rotate_cert(
         _ => None,
     };
 
-    if let Some(dst_retired) = retired_slot {
-        hw.piv_move_key(
-            opts.serial,
-            opts.slot.slot_id(),
-            dst_retired,
-            auth_mgmt_key,
-            auth_pin,
-        )?;
-    }
-
-    let (status, csr_pem, csr_path) = match opts.mode {
-        CertRotateMode::SelfSigned {
-            subject,
-            valid_days,
-            algorithm,
-        } => {
-            let spec = PivKeySpec {
-                algorithm: algorithm
-                    .or_else(|| existing_summary.as_ref().map(|c| c.algorithm))
-                    .unwrap_or(CertAlgorithm::EccP256),
-                touch_policy: None,
-                pin_policy: None,
-            };
-            let subj = subject
-                .or_else(|| existing_summary.as_ref().map(|c| c.subject.clone()))
-                .unwrap_or_else(|| default_subject(opts.slot));
-            hw.piv_generate_key(opts.serial, opts.slot, &spec, auth_mgmt_key, auth_pin)?;
-            hw.piv_generate_self_signed_cert(
-                opts.serial,
-                opts.slot,
-                &subj,
-                valid_days,
-                auth_mgmt_key,
-                auth_pin,
-                &opts.now_rfc3339,
-            )?;
-            (RotationStatus::Pending, None, None)
-        }
-        CertRotateMode::Csr {
-            subject,
-            algorithm,
-            out_path,
-        } => {
-            let spec = PivKeySpec {
-                algorithm: algorithm
-                    .or_else(|| existing_summary.as_ref().map(|c| c.algorithm))
-                    .unwrap_or(CertAlgorithm::EccP256),
-                touch_policy: None,
-                pin_policy: None,
-            };
-            let subj = subject
-                .or_else(|| existing_summary.as_ref().map(|c| c.subject.clone()))
-                .unwrap_or_else(|| default_subject(opts.slot));
-            hw.piv_generate_key(opts.serial, opts.slot, &spec, auth_mgmt_key, auth_pin)?;
-            let pem = hw.piv_generate_csr(opts.serial, opts.slot, &subj, auth_mgmt_key, auth_pin)?;
-            let path_str = if let Some(path) = out_path {
-                std::fs::write(&path, &pem)?;
-                Some(path.display().to_string())
-            } else {
-                None
-            };
-            (RotationStatus::PendingCsr, Some(pem), path_str)
-        }
-        CertRotateMode::Import { file_password, .. } => {
-            let data = import_data.expect("import_data loaded for Import mode");
-            hw.piv_import_key_and_cert(
-                opts.serial,
-                opts.slot,
-                &data,
-                file_password.as_ref(),
-                None,
-                auth_mgmt_key,
-                auth_pin,
-            )?;
-            (RotationStatus::Pending, None, None)
-        }
+    let rotation_id = generate_cert_rotation_id(opts.slot)?;
+    let rollback_staged = if let Some(old_pem) = existing_cert_pem {
+        secrets.set_rollback(&rotation_id, &Zeroizing::new(old_pem))?;
+        true
+    } else {
+        false
     };
 
-    let rotation_id = generate_cert_rotation_id(opts.slot)?;
-    if let Some(old_pem) = existing_cert_pem {
-        secrets.set_rollback(&rotation_id, &Zeroizing::new(old_pem))?;
-    }
+    let hw_result = (|| -> Result<(RotationStatus, Option<String>, Option<String>), RotateError> {
+        if let Some(dst_retired) = retired_slot {
+            hw.piv_move_key(
+                opts.serial,
+                opts.slot.slot_id(),
+                dst_retired,
+                auth_mgmt_key,
+                auth_pin,
+            )?;
+        }
+
+        match opts.mode {
+            CertRotateMode::SelfSigned {
+                subject,
+                valid_days,
+                algorithm,
+            } => {
+                let spec = PivKeySpec {
+                    algorithm: algorithm
+                        .or_else(|| existing_summary.as_ref().map(|c| c.algorithm))
+                        .unwrap_or(CertAlgorithm::EccP256),
+                    touch_policy: None,
+                    pin_policy: None,
+                };
+                let subj = subject
+                    .or_else(|| existing_summary.as_ref().map(|c| c.subject.clone()))
+                    .unwrap_or_else(|| default_subject(opts.slot));
+                hw.piv_generate_key(opts.serial, opts.slot, &spec, auth_mgmt_key, auth_pin)?;
+                hw.piv_generate_self_signed_cert(
+                    opts.serial,
+                    opts.slot,
+                    &subj,
+                    valid_days,
+                    auth_mgmt_key,
+                    auth_pin,
+                    &opts.now_rfc3339,
+                )?;
+                Ok((RotationStatus::Pending, None, None))
+            }
+            CertRotateMode::Csr {
+                subject,
+                algorithm,
+                out_path,
+            } => {
+                let spec = PivKeySpec {
+                    algorithm: algorithm
+                        .or_else(|| existing_summary.as_ref().map(|c| c.algorithm))
+                        .unwrap_or(CertAlgorithm::EccP256),
+                    touch_policy: None,
+                    pin_policy: None,
+                };
+                let subj = subject
+                    .or_else(|| existing_summary.as_ref().map(|c| c.subject.clone()))
+                    .unwrap_or_else(|| default_subject(opts.slot));
+                hw.piv_generate_key(opts.serial, opts.slot, &spec, auth_mgmt_key, auth_pin)?;
+                let pem =
+                    hw.piv_generate_csr(opts.serial, opts.slot, &subj, auth_mgmt_key, auth_pin)?;
+                let path_str = if let Some(path) = out_path {
+                    std::fs::write(&path, &pem)?;
+                    Some(path.display().to_string())
+                } else {
+                    None
+                };
+                Ok((RotationStatus::PendingCsr, Some(pem), path_str))
+            }
+            CertRotateMode::Import { file_password, .. } => {
+                let data = import_data.expect("import_data loaded for Import mode");
+                hw.piv_import_key_and_cert(
+                    opts.serial,
+                    opts.slot,
+                    &data,
+                    file_password.as_ref(),
+                    None,
+                    auth_mgmt_key,
+                    auth_pin,
+                )?;
+                Ok((RotationStatus::Pending, None, None))
+            }
+        }
+    })();
+
+    let (status, csr_pem, csr_path) = match hw_result {
+        Ok(res) => res,
+        Err(err) => {
+            if rollback_staged {
+                let _ = secrets.delete_rollback(&rotation_id);
+            }
+            return Err(err);
+        }
+    };
 
     state.rotations.push(RotationRecord {
         id: rotation_id.clone(),
@@ -739,5 +755,85 @@ mod tests {
         assert!(matches!(err, RotateError::SafetyGuardBlocked(_)));
         assert_eq!(err.exit_code(), 3);
         assert_eq!(state.rotations.len(), 1);
+    }
+
+    struct FailingRollbackStore;
+
+    impl SecretStore for FailingRollbackStore {
+        fn get_current(
+            &self,
+            _serial: u32,
+            _target: crate::core::hardware::SecretTarget,
+        ) -> Result<Option<Zeroizing<String>>, RotateError> {
+            Ok(None)
+        }
+
+        fn set_current(
+            &mut self,
+            _serial: u32,
+            _target: crate::core::hardware::SecretTarget,
+            _secret: &Zeroizing<String>,
+        ) -> Result<(), RotateError> {
+            Ok(())
+        }
+
+        fn get_rollback(&self, _rotation_id: &str) -> Result<Option<Zeroizing<String>>, RotateError> {
+            Ok(None)
+        }
+
+        fn set_rollback(
+            &mut self,
+            _rotation_id: &str,
+            _secret: &Zeroizing<String>,
+        ) -> Result<(), RotateError> {
+            Err(RotateError::Keyring("keyring write failed".into()))
+        }
+
+        fn delete_rollback(&mut self, _rotation_id: &str) -> Result<(), RotateError> {
+            Ok(())
+        }
+
+        fn get_oath_fallback(
+            &self,
+            _device_id: &str,
+        ) -> Result<Option<Zeroizing<String>>, RotateError> {
+            Ok(None)
+        }
+    }
+
+    #[test]
+    fn test_rollback_backup_failure_aborts_before_hardware_mutation() {
+        let mut hw = setup_device_with_cert((5, 7, 1), PivSlot::Auth9a);
+        let mut state = RotateState::default();
+        let mut secrets = FailingRollbackStore;
+
+        let opts = CertRotateOptions {
+            serial: SERIAL,
+            slot: PivSlot::Auth9a,
+            mode: CertRotateMode::SelfSigned {
+                subject: Some("CN=ShouldNotRotate".into()),
+                valid_days: 365,
+                algorithm: None,
+            },
+            pin: None,
+            mgmt_key: Some(Zeroizing::new(DEFAULT_MGMT_KEY.into())),
+            allow_irreversible: false,
+            dry_run: false,
+            now_rfc3339: NOW.into(),
+        };
+
+        let err = rotate_cert(&mut hw, &mut state, &mut secrets, opts).unwrap_err();
+        assert!(matches!(err, RotateError::Keyring(_)));
+        assert_eq!(err.exit_code(), 1);
+
+        // Hardware key was not moved, cert was not overwritten, and no state record was added.
+        assert!(hw.piv_occupied_retired_slots(SERIAL).unwrap().is_empty());
+        assert_eq!(
+            hw.piv_export_cert_pem(SERIAL, PivSlot::Auth9a)
+                .unwrap()
+                .as_deref(),
+            Some(OLD_CERT_PEM)
+        );
+        assert!(state.rotations.is_empty());
     }
 }
