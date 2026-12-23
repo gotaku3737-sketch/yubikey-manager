@@ -112,6 +112,17 @@ fn rollback_secret(
 
     let current_secret = secrets.get_current(record.serial, target)?;
 
+    let check_retries = |remaining: u32| -> Result<(), RotateError> {
+        if remaining <= 1 && !opts.force {
+            return Err(RotateError::SafetyGuardBlocked(format!(
+                "Only {remaining} retry remaining for {} on device {}; pass --force to override",
+                target.as_str(),
+                record.serial
+            )));
+        }
+        Ok(())
+    };
+
     match target {
         SecretTarget::PivPin => {
             let curr = current_secret.as_ref().ok_or_else(|| {
@@ -121,6 +132,7 @@ fn rollback_secret(
                     record.id
                 ))
             })?;
+            check_retries(hw.piv_pin_retries(record.serial)?)?;
             hw.piv_change_pin(record.serial, curr, &old_secret)?;
         }
         SecretTarget::PivPuk => {
@@ -131,6 +143,7 @@ fn rollback_secret(
                     record.id
                 ))
             })?;
+            check_retries(hw.piv_puk_retries(record.serial)?)?;
             hw.piv_change_puk(record.serial, curr, &old_secret)?;
         }
         SecretTarget::PivMgmtKey => {
@@ -160,6 +173,7 @@ fn rollback_secret(
                     record.id
                 ))
             })?;
+            check_retries(hw.fido_pin_retries(record.serial)?)?;
             hw.fido_change_pin(record.serial, curr, &old_secret)?;
         }
         SecretTarget::OathPassword => {
@@ -222,6 +236,7 @@ fn rollback_piv_cert(
     let (auth_mgmt_key, auth_pin) =
         resolve_piv_auth(hw, record.serial, &opts.piv_mgmt_key, &opts.piv_pin)?;
 
+    hw.piv_delete_key(record.serial, slot.slot_id(), auth_mgmt_key, auth_pin)?;
     hw.piv_move_key(
         record.serial,
         retired_slot,
@@ -402,25 +417,29 @@ pub fn commit(
             .collect()
     };
 
-    let mut committed_ids = Vec::with_capacity(indices.len());
+    // Pass 1: perform all hardware retired-slot deletions before touching secrets or state.
     let mut cleaned_retired_slots = Vec::new();
+    if cleanup_retired_slot {
+        for &idx in &indices {
+            let serial = state.rotations[idx].serial;
+            if let Some(slot) = state.rotations[idx].retired_slot {
+                let hw_ref = hw.as_deref_mut().ok_or_else(|| {
+                    RotateError::Hardware(
+                        "Hardware connection required to clean retired PIV slot".into(),
+                    )
+                })?;
+                let mgmt_key = secrets.get_current(serial, SecretTarget::PivMgmtKey)?;
+                let pin = secrets.get_current(serial, SecretTarget::PivPin)?;
+                hw_ref.piv_delete_key(serial, slot, mgmt_key.as_ref(), pin.as_ref())?;
+                cleaned_retired_slots.push(slot);
+            }
+        }
+    }
 
+    // Pass 2: erase rollback secrets and mark all selected records Committed.
+    let mut committed_ids = Vec::with_capacity(indices.len());
     for idx in indices {
         let id = state.rotations[idx].id.clone();
-        let serial = state.rotations[idx].serial;
-        let retired_slot = state.rotations[idx].retired_slot;
-
-        if cleanup_retired_slot && let Some(slot) = retired_slot {
-            let hw_ref = hw.as_deref_mut().ok_or_else(|| {
-                RotateError::Hardware(
-                    "Hardware connection required to clean retired PIV slot".into(),
-                )
-            })?;
-            let mgmt_key = secrets.get_current(serial, SecretTarget::PivMgmtKey)?;
-            let pin = secrets.get_current(serial, SecretTarget::PivPin)?;
-            hw_ref.piv_delete_key(serial, slot, mgmt_key.as_ref(), pin.as_ref())?;
-            cleaned_retired_slots.push(slot);
-        }
 
         // Erase rollback secret only; preserve current secret entry.
         secrets.delete_rollback(&id)?;
@@ -742,6 +761,8 @@ mod tests {
                 to: "standby".into(),
                 mirror_config: true,
                 mirror_piv_certs: false,
+                pin: None,
+                mgmt_key: None,
                 dry_run: false,
                 now_rfc3339: NOW.into(),
             },
@@ -750,7 +771,7 @@ mod tests {
 
         assert_eq!(
             hw.device(STANDBY_SERIAL).unwrap().usb_enabled,
-            vec!["PIV", "FIDO2", "OATH"]
+            vec!["FIDO2", "PIV", "OATH"]
         );
 
         let rot_id = swap.rotation_id.unwrap();
@@ -927,5 +948,287 @@ mod tests {
         .unwrap();
         assert_eq!(res2.cleaned_retired_slots, vec![retired2]);
         assert!(!hw2.device(SERIAL).unwrap().piv_keys.contains(&retired2));
+    }
+
+    #[test]
+    fn test_rollback_secret_blocks_when_retries_le_one_without_force_and_allows_with_force() {
+        for target in [
+            SecretTarget::PivPin,
+            SecretTarget::PivPuk,
+            SecretTarget::FidoPin,
+        ] {
+            let mut hw = setup_secret_hw();
+            hw.device_mut(SERIAL).unwrap().fido_pin = Some(Zeroizing::new("112233".into()));
+            let mut state = RotateState::default();
+            let mut secrets = InMemorySecretStore::new();
+            let (old_val, new_val) = match target {
+                SecretTarget::PivPin => ("123456", "654321"),
+                SecretTarget::PivPuk => ("12345678", "87654321"),
+                SecretTarget::FidoPin => ("112233", "445566"),
+                _ => unreachable!(),
+            };
+            let rot = rotate_secret(
+                &mut hw,
+                &mut state,
+                &mut secrets,
+                SecretRotateOptions {
+                    serial: SERIAL,
+                    target,
+                    current: Some(Zeroizing::new(old_val.into())),
+                    current_from_keyring: false,
+                    new_secret: Some(Zeroizing::new(new_val.into())),
+                    generate: false,
+                    force: false,
+                    dry_run: false,
+                    mgmt_key_type: None,
+                    mgmt_key_touch: None,
+                    piv_pin_for_protected: None,
+                    now_rfc3339: NOW.into(),
+                },
+            )
+            .unwrap();
+            let rot_id = rot.rotation_id.unwrap();
+
+            match target {
+                SecretTarget::PivPin => hw.device_mut(SERIAL).unwrap().piv_pin_retries = 1,
+                SecretTarget::PivPuk => hw.device_mut(SERIAL).unwrap().piv_puk_retries = 1,
+                SecretTarget::FidoPin => hw.device_mut(SERIAL).unwrap().fido_pin_retries = 1,
+                _ => unreachable!(),
+            }
+
+            let err = rollback(
+                &mut hw,
+                &mut state,
+                &mut secrets,
+                RollbackOptions {
+                    rotation_id: Some(rot_id.clone()),
+                    force: false,
+                    dry_run: false,
+                    piv_pin: None,
+                    piv_mgmt_key: None,
+                    now_rfc3339: LATER.into(),
+                },
+            )
+            .unwrap_err();
+            assert!(matches!(err, RotateError::SafetyGuardBlocked(_)));
+            assert_eq!(err.exit_code(), 3);
+            assert_eq!(state.rotations[0].status, RotationStatus::Pending);
+
+            rollback(
+                &mut hw,
+                &mut state,
+                &mut secrets,
+                RollbackOptions {
+                    rotation_id: Some(rot_id),
+                    force: true,
+                    dry_run: false,
+                    piv_pin: None,
+                    piv_mgmt_key: None,
+                    now_rfc3339: LATER.into(),
+                },
+            )
+            .unwrap();
+            assert_eq!(state.rotations[0].status, RotationStatus::RolledBack);
+        }
+    }
+
+    struct FailSecondDeleteHw {
+        inner: MockHardwareOps,
+        delete_calls: usize,
+        fail_on_call: usize,
+    }
+
+    impl HardwareOps for FailSecondDeleteHw {
+        fn list_connected_serials(&mut self) -> Result<Vec<u32>, RotateError> {
+            self.inner.list_connected_serials()
+        }
+        fn snapshot(&mut self, serial: u32) -> Result<crate::core::hardware::DeviceSnapshot, RotateError> {
+            self.inner.snapshot(serial)
+        }
+        fn piv_pin_retries(&mut self, serial: u32) -> Result<u32, RotateError> {
+            self.inner.piv_pin_retries(serial)
+        }
+        fn piv_puk_retries(&mut self, serial: u32) -> Result<u32, RotateError> {
+            self.inner.piv_puk_retries(serial)
+        }
+        fn piv_mgmt_key_info(&mut self, serial: u32) -> Result<crate::core::hardware::PivMgmtKeyInfo, RotateError> {
+            self.inner.piv_mgmt_key_info(serial)
+        }
+        fn piv_change_pin(&mut self, serial: u32, old_pin: &Zeroizing<String>, new_pin: &Zeroizing<String>) -> Result<(), RotateError> {
+            self.inner.piv_change_pin(serial, old_pin, new_pin)
+        }
+        fn piv_change_puk(&mut self, serial: u32, old_puk: &Zeroizing<String>, new_puk: &Zeroizing<String>) -> Result<(), RotateError> {
+            self.inner.piv_change_puk(serial, old_puk, new_puk)
+        }
+        fn piv_set_mgmt_key(&mut self, serial: u32, auth_mgmt_key: Option<&Zeroizing<String>>, auth_pin: Option<&Zeroizing<String>>, new_key: &Zeroizing<String>, key_type: crate::core::hardware::MgmtKeyType, touch_required: bool, store_pin_protected: bool) -> Result<(), RotateError> {
+            self.inner.piv_set_mgmt_key(serial, auth_mgmt_key, auth_pin, new_key, key_type, touch_required, store_pin_protected)
+        }
+        fn piv_export_cert_pem(&mut self, serial: u32, slot: PivSlot) -> Result<Option<String>, RotateError> {
+            self.inner.piv_export_cert_pem(serial, slot)
+        }
+        fn piv_occupied_retired_slots(&mut self, serial: u32) -> Result<Vec<u8>, RotateError> {
+            self.inner.piv_occupied_retired_slots(serial)
+        }
+        fn piv_move_key(&mut self, serial: u32, from_slot: u8, to_slot: u8, mgmt_key: Option<&Zeroizing<String>>, pin: Option<&Zeroizing<String>>) -> Result<(), RotateError> {
+            self.inner.piv_move_key(serial, from_slot, to_slot, mgmt_key, pin)
+        }
+        fn piv_delete_key(&mut self, serial: u32, slot: u8, mgmt_key: Option<&Zeroizing<String>>, pin: Option<&Zeroizing<String>>) -> Result<(), RotateError> {
+            self.delete_calls += 1;
+            if self.delete_calls == self.fail_on_call {
+                return Err(RotateError::Hardware("delete failed on second slot".into()));
+            }
+            self.inner.piv_delete_key(serial, slot, mgmt_key, pin)
+        }
+        fn piv_generate_key(&mut self, serial: u32, slot: PivSlot, spec: &crate::core::hardware::PivKeySpec, mgmt_key: Option<&Zeroizing<String>>, pin: Option<&Zeroizing<String>>) -> Result<(), RotateError> {
+            self.inner.piv_generate_key(serial, slot, spec, mgmt_key, pin)
+        }
+        fn piv_generate_self_signed_cert(&mut self, serial: u32, slot: PivSlot, subject: &str, valid_days: u32, mgmt_key: Option<&Zeroizing<String>>, pin: Option<&Zeroizing<String>>, now_rfc3339: &str) -> Result<String, RotateError> {
+            self.inner.piv_generate_self_signed_cert(serial, slot, subject, valid_days, mgmt_key, pin, now_rfc3339)
+        }
+        fn piv_generate_csr(&mut self, serial: u32, slot: PivSlot, subject: &str, mgmt_key: Option<&Zeroizing<String>>, pin: Option<&Zeroizing<String>>) -> Result<String, RotateError> {
+            self.inner.piv_generate_csr(serial, slot, subject, mgmt_key, pin)
+        }
+        fn piv_put_cert_pem(&mut self, serial: u32, slot: PivSlot, cert_pem: &str, mgmt_key: Option<&Zeroizing<String>>, pin: Option<&Zeroizing<String>>) -> Result<(), RotateError> {
+            self.inner.piv_put_cert_pem(serial, slot, cert_pem, mgmt_key, pin)
+        }
+        fn piv_import_key_and_cert(&mut self, serial: u32, slot: PivSlot, data: &[u8], file_password: Option<&Zeroizing<String>>, spec: Option<&crate::core::hardware::PivKeySpec>, mgmt_key: Option<&Zeroizing<String>>, pin: Option<&Zeroizing<String>>) -> Result<(), RotateError> {
+            self.inner.piv_import_key_and_cert(serial, slot, data, file_password, spec, mgmt_key, pin)
+        }
+        fn fido_pin_retries(&mut self, serial: u32) -> Result<u32, RotateError> {
+            self.inner.fido_pin_retries(serial)
+        }
+        fn fido_set_pin(&mut self, serial: u32, new_pin: &Zeroizing<String>) -> Result<(), RotateError> {
+            self.inner.fido_set_pin(serial, new_pin)
+        }
+        fn fido_change_pin(&mut self, serial: u32, old_pin: &Zeroizing<String>, new_pin: &Zeroizing<String>) -> Result<(), RotateError> {
+            self.inner.fido_change_pin(serial, old_pin, new_pin)
+        }
+        fn oath_device_id(&mut self, serial: u32) -> Result<String, RotateError> {
+            self.inner.oath_device_id(serial)
+        }
+        fn oath_has_key(&mut self, serial: u32) -> Result<bool, RotateError> {
+            self.inner.oath_has_key(serial)
+        }
+        fn oath_validate_key(&mut self, serial: u32, password: &Zeroizing<String>) -> Result<bool, RotateError> {
+            self.inner.oath_validate_key(serial, password)
+        }
+        fn oath_set_key(&mut self, serial: u32, current_password: Option<&Zeroizing<String>>, new_password: &Zeroizing<String>) -> Result<(), RotateError> {
+            self.inner.oath_set_key(serial, current_password, new_password)
+        }
+        fn oath_unset_key(&mut self, serial: u32, current_password: &Zeroizing<String>) -> Result<(), RotateError> {
+            self.inner.oath_unset_key(serial, current_password)
+        }
+        fn oath_list_accounts(&mut self, serial: u32, password: Option<&Zeroizing<String>>) -> Result<Vec<String>, RotateError> {
+            self.inner.oath_list_accounts(serial, password)
+        }
+        fn mgmt_set_enabled_apps(&mut self, serial: u32, usb_enabled: &[String], nfc_enabled: &[String]) -> Result<(), RotateError> {
+            self.inner.mgmt_set_enabled_apps(serial, usb_enabled, nfc_enabled)
+        }
+    }
+
+    #[test]
+    fn test_commit_all_cleanup_two_pass_preserves_secrets_and_state_on_hw_failure() {
+        let mut inner = setup_cert_hw((5, 7, 1));
+        inner.device_mut(SERIAL).unwrap().piv_keys.insert(PivSlot::Sig9c.slot_id());
+        inner.device_mut(SERIAL).unwrap().piv_certs.insert(
+            PivSlot::Sig9c,
+            (
+                CertSummary {
+                    slot: PivSlot::Sig9c,
+                    subject: "CN=Old9c".into(),
+                    not_after_rfc3339: "2027-06-01T00:00:00Z".into(),
+                    algorithm: CertAlgorithm::EccP256,
+                },
+                OLD_CERT_PEM.into(),
+            ),
+        );
+
+        let mut state = RotateState::default();
+        let mut secrets = InMemorySecretStore::new();
+        secrets
+            .set_current(
+                SERIAL,
+                SecretTarget::PivMgmtKey,
+                &Zeroizing::new(DEFAULT_MGMT_KEY.into()),
+            )
+            .unwrap();
+
+        let rot1 = rotate_cert(
+            &mut inner,
+            &mut state,
+            &mut secrets,
+            CertRotateOptions {
+                serial: SERIAL,
+                slot: PivSlot::Auth9a,
+                mode: CertRotateMode::SelfSigned {
+                    subject: Some("CN=New9a".into()),
+                    valid_days: 365,
+                    algorithm: Some(CertAlgorithm::EccP256),
+                },
+                pin: None,
+                mgmt_key: Some(Zeroizing::new(DEFAULT_MGMT_KEY.into())),
+                allow_irreversible: false,
+                dry_run: false,
+                now_rfc3339: NOW.into(),
+            },
+        )
+        .unwrap();
+        let rot2 = rotate_cert(
+            &mut inner,
+            &mut state,
+            &mut secrets,
+            CertRotateOptions {
+                serial: SERIAL,
+                slot: PivSlot::Sig9c,
+                mode: CertRotateMode::SelfSigned {
+                    subject: Some("CN=New9c".into()),
+                    valid_days: 365,
+                    algorithm: Some(CertAlgorithm::EccP256),
+                },
+                pin: None,
+                mgmt_key: Some(Zeroizing::new(DEFAULT_MGMT_KEY.into())),
+                allow_irreversible: false,
+                dry_run: false,
+                now_rfc3339: NOW.into(),
+            },
+        )
+        .unwrap();
+
+        let mut hw = FailSecondDeleteHw {
+            inner,
+            delete_calls: 0,
+            fail_on_call: 2,
+        };
+        let err = commit(
+            Some(&mut hw),
+            &mut state,
+            &mut secrets,
+            None,
+            true,
+            true,
+            LATER.into(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("delete failed on second slot"));
+
+        // Neither rotation's rollback secret or status should have been mutated.
+        assert!(
+            secrets
+                .get_rollback(rot1.rotation_id.as_deref().unwrap())
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            secrets
+                .get_rollback(rot2.rotation_id.as_deref().unwrap())
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            state
+                .rotations
+                .iter()
+                .all(|r| r.status == RotationStatus::Pending)
+        );
     }
 }

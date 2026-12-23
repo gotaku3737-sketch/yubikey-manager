@@ -251,6 +251,9 @@ pub struct PivMgmtKeyInfo {
     pub pin_protected: bool,
 }
 
+/// Prefix marking a raw hex-encoded 16-byte `OathAccessKey` from the legacy `oath_keys` store.
+pub const OATH_RAW_KEY_PREFIX: &str = "oath-raw-key:";
+
 /// Hardware operations boundary isolating core rotation logic from physical USB/NFC I/O.
 pub trait HardwareOps {
     /// Lists serial numbers of currently connected YubiKeys.
@@ -369,6 +372,19 @@ pub trait HardwareOps {
         pin: Option<&Zeroizing<String>>,
     ) -> Result<(), RotateError>;
 
+    /// Validates an import bundle (PEM or PKCS#12) before mutating hardware state.
+    fn piv_validate_import(
+        &self,
+        data: &[u8],
+        _file_password: Option<&Zeroizing<String>>,
+        _spec: Option<&PivKeySpec>,
+    ) -> Result<(), RotateError> {
+        if data.is_empty() {
+            return Err(RotateError::Usage("Empty key/certificate import data".into()));
+        }
+        Ok(())
+    }
+
     /// Imports a private key and certificate from PEM or PKCS#12 bytes into `slot`.
     fn piv_import_key_and_cert(
         &mut self,
@@ -398,6 +414,9 @@ pub trait HardwareOps {
     ) -> Result<(), RotateError>;
 
     // --- OATH ---
+
+    /// Returns the OATH application device ID used as the lookup key in the legacy `oath_keys` store.
+    fn oath_device_id(&mut self, serial: u32) -> Result<String, RotateError>;
 
     /// Returns whether the OATH application has a password configured.
     fn oath_has_key(&mut self, serial: u32) -> Result<bool, RotateError>;
@@ -468,6 +487,7 @@ mod mock {
         pub piv_key_algorithms: BTreeMap<PivSlot, CertAlgorithm>,
         pub fido_pin: Option<Zeroizing<String>>,
         pub fido_pin_retries: u32,
+        pub oath_device_id: String,
         pub oath_password: Option<Zeroizing<String>>,
         pub oath_accounts: Vec<String>,
     }
@@ -497,6 +517,7 @@ mod mock {
                 piv_key_algorithms: BTreeMap::new(),
                 fido_pin: None,
                 fido_pin_retries: 8,
+                oath_device_id: format!("oath-{serial}"),
                 oath_password: None,
                 oath_accounts: Vec::new(),
             }
@@ -734,11 +755,17 @@ mod mock {
             }
             self.verify_piv_auth(serial, mgmt_key, pin)?;
             let dev = self.get_device_mut(serial)?;
-            if !dev.piv_keys.remove(&from_slot) {
+            if !dev.piv_keys.contains(&from_slot) {
                 return Err(RotateError::Hardware(format!(
                     "No private key present in slot 0x{from_slot:02X}"
                 )));
             }
+            if dev.piv_keys.contains(&to_slot) {
+                return Err(RotateError::Hardware(format!(
+                    "Destination slot 0x{to_slot:02X} already contains a private key"
+                )));
+            }
+            dev.piv_keys.remove(&from_slot);
             dev.piv_keys.insert(to_slot);
             Ok(())
         }
@@ -959,6 +986,10 @@ mod mock {
             Ok(())
         }
 
+        fn oath_device_id(&mut self, serial: u32) -> Result<String, RotateError> {
+            Ok(self.get_device(serial)?.oath_device_id.clone())
+        }
+
         fn oath_has_key(&mut self, serial: u32) -> Result<bool, RotateError> {
             Ok(self.get_device(serial)?.oath_password.is_some())
         }
@@ -1110,5 +1141,29 @@ mod tests {
         let json = serde_json::to_string(&snap2).unwrap();
         let decoded: DeviceSnapshot = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded, snap2);
+    }
+
+    #[test]
+    fn test_mock_piv_move_key_rejects_occupied_destination() {
+        let mut dev = MockDevice::new(12345678, (5, 7, 1));
+        dev.piv_keys.insert(PivSlot::Auth9a.slot_id());
+        dev.piv_keys.insert(0x82);
+        let mut hw = MockHardwareOps::new();
+        hw.insert_device(dev);
+
+        let mgmt_key = Zeroizing::new(
+            "010203040506070801020304050607080102030405060708".to_string(),
+        );
+        let err = hw
+            .piv_move_key(12345678, 0x82, PivSlot::Auth9a.slot_id(), Some(&mgmt_key), None)
+            .unwrap_err();
+        assert!(matches!(err, RotateError::Hardware(_)));
+        assert!(hw.device(12345678).unwrap().piv_keys.contains(&0x82));
+        assert!(
+            hw.device(12345678)
+                .unwrap()
+                .piv_keys
+                .contains(&PivSlot::Auth9a.slot_id())
+        );
     }
 }

@@ -171,6 +171,7 @@ pub fn run_wizard(base: &Cli) -> Result<Command, RotateError> {
                             to,
                             mirror_config: false,
                             mirror_piv_certs: false,
+                            auth: PivAuthArgs::default(),
                         }),
                     })
                 }

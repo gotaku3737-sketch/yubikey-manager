@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use ykman::appdata::{AppData, AppDataError};
 use zeroize::Zeroizing;
 
-use crate::core::hardware::{DeviceSnapshot, PivSlot, SecretTarget};
+use crate::core::hardware::{DeviceSnapshot, OATH_RAW_KEY_PREFIX, PivSlot, SecretTarget};
 use crate::error::RotateError;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -144,6 +144,11 @@ pub struct RotateState {
 
 /// Encrypted secret storage boundary for current credentials, rollback payloads, and OATH fallback keys.
 pub trait SecretStore {
+    /// Ensures the underlying secret storage (e.g. OS keyring) is unlocked before mutating hardware.
+    fn ensure_unlocked(&mut self) -> Result<(), RotateError> {
+        Ok(())
+    }
+
     /// Retrieves the stored current secret for `(serial, target)`.
     fn get_current(
         &self,
@@ -248,6 +253,16 @@ impl AppDataSecretStore {
 }
 
 impl SecretStore for AppDataSecretStore {
+    fn ensure_unlocked(&mut self) -> Result<(), RotateError> {
+        lock_appdata(&self.current)?
+            .ensure_unlocked()
+            .map_err(map_appdata_error)?;
+        lock_appdata(&self.rollback)?
+            .ensure_unlocked()
+            .map_err(map_appdata_error)?;
+        Ok(())
+    }
+
     fn get_current(
         &self,
         serial: u32,
@@ -295,7 +310,16 @@ impl SecretStore for AppDataSecretStore {
 
     fn get_oath_fallback(&self, device_id: &str) -> Result<Option<Zeroizing<String>>, RotateError> {
         // Strictly read-only access to the existing `oath_keys` AppData store.
-        read_optional_appdata_secret(&self.oath_keys, device_id)
+        // `oath_keys` stores raw 16-byte `OathAccessKey` values as hex strings, so tag them
+        // with `OATH_RAW_KEY_PREFIX` without modifying the underlying store.
+        let value = read_optional_appdata_secret(&self.oath_keys, device_id)?;
+        Ok(value.map(|hex_key| {
+            if hex_key.starts_with(OATH_RAW_KEY_PREFIX) {
+                hex_key
+            } else {
+                Zeroizing::new(format!("{OATH_RAW_KEY_PREFIX}{}", hex_key.as_str()))
+            }
+        }))
     }
 }
 

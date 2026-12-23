@@ -68,22 +68,43 @@ pub fn print_secret_result(res: &SecretRotateResult, json: bool) -> Result<(), R
     if json {
         return print_json_ok(res);
     }
+    let stdout = std::io::stdout();
+    let is_tty = stdout.is_terminal();
+    let mut handle = stdout.lock();
+    write_secret_result(&mut handle, res, is_tty)
+}
 
-    println!("{}", res.message);
+/// Writes the human-readable rendering of a [`SecretRotateResult`] to `out`.
+pub fn write_secret_result(
+    out: &mut impl std::io::Write,
+    res: &SecretRotateResult,
+    is_tty: bool,
+) -> Result<(), RotateError> {
+    writeln!(out, "{}", res.message)?;
     if let Some(id) = &res.rotation_id {
-        println!("Rotation ID: {id}");
-        println!("Status: pending (run `ykman-rotate commit {id}` or `ykman-rotate rollback {id}`)");
+        writeln!(out, "Rotation ID: {id}")?;
+        writeln!(
+            out,
+            "Status: pending (run `ykman-rotate commit {id}` or `ykman-rotate rollback {id}`)"
+        )?;
     }
     if let Some(retries) = res.retries_remaining {
-        println!("Retries remaining: {retries}");
+        writeln!(out, "Retries remaining: {retries}")?;
     }
-    if let Some(secret) = &res.generated_secret {
-        if std::io::stdout().is_terminal() {
-            println!("Generated secret (shown once — save it now): {}", secret.as_str());
+    if !res.dry_run
+        && let Some(secret) = &res.generated_secret
+    {
+        if is_tty {
+            writeln!(
+                out,
+                "Generated secret (shown once — save it now): {}",
+                secret.as_str()
+            )?;
         } else {
-            println!(
+            writeln!(
+                out,
                 "Generated secret was stored in your OS keyring (not printed to non-TTY stdout)."
-            );
+            )?;
         }
     }
     Ok(())

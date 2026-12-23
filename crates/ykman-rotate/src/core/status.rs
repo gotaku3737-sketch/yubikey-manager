@@ -90,7 +90,7 @@ pub fn evaluate_status(state: &RotateState, now_rfc3339: &str) -> Result<StatusR
             if SecretTarget::from_str(&rec.target).is_err() {
                 continue;
             }
-            let ts = parse_timestamp(&rec.updated_at, "rotation updated_at")?;
+            let ts = parse_timestamp(&rec.created_at, "rotation created_at")?;
             let key = (rec.serial, rec.target.clone());
             latest_by_target
                 .entry(key)
@@ -212,6 +212,36 @@ mod tests {
         assert_eq!(report.secret_warnings.len(), 1);
         assert_eq!(report.secret_warnings[0].serial, 12345678);
         assert_eq!(report.secret_warnings[0].target, "piv-pin");
+        assert!(report.secret_warnings[0].age_days >= 200);
+    }
+
+    #[test]
+    fn test_evaluate_status_uses_created_at_not_updated_at_for_secret_age() {
+        let state = RotateState {
+            devices: vec![],
+            rotations: vec![RotationRecord {
+                id: "rot-committed-later".into(),
+                created_at: "2026-06-01T00:00:00Z".into(),
+                updated_at: "2026-12-20T00:00:00Z".into(),
+                serial: 12345678,
+                target: "piv-pin".into(),
+                slot: None,
+                status: RotationStatus::Committed,
+                rollbackable: false,
+                retired_slot: None,
+                csr_path: None,
+                previous_active_serial: None,
+                mirrored_usb_prev: None,
+                mirrored_nfc_prev: None,
+            }],
+            policy: PolicyConfig {
+                cert_warn_days: 30,
+                pin_max_age_days: Some(90),
+            },
+        };
+
+        let report = evaluate_status(&state, "2026-12-22T00:00:00Z").unwrap();
+        assert_eq!(report.secret_warnings.len(), 1);
         assert!(report.secret_warnings[0].age_days >= 200);
     }
 }

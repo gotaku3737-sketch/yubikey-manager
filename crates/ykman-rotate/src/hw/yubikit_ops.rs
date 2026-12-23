@@ -34,8 +34,8 @@ use yubikit::smartcard::SmartCardConnection;
 use zeroize::Zeroizing;
 
 use crate::core::hardware::{
-    CertAlgorithm, CertSummary, DeviceSnapshot, HardwareOps, MgmtKeyType, PivKeySpec,
-    PivMgmtKeyInfo, PivSlot,
+    CertAlgorithm, CertSummary, DeviceSnapshot, HardwareOps, MgmtKeyType, OATH_RAW_KEY_PREFIX,
+    PivKeySpec, PivMgmtKeyInfo, PivSlot,
 };
 use crate::error::RotateError;
 
@@ -407,11 +407,105 @@ pub fn build_csr_pem(
         .map_err(|e| RotateError::Hardware(format!("Failed to encode CSR PEM: {e}")))
 }
 
-/// Decodes a hex-encoded PIV management key into zeroizing bytes.
+/// Decodes a hex-encoded PIV management key into zeroizing bytes without echoing invalid input.
 fn decode_mgmt_key_hex(key_hex: &Zeroizing<String>) -> Result<Zeroizing<Vec<u8>>, RotateError> {
     let bytes = hex::decode(key_hex.as_str())
-        .map_err(|e| RotateError::Usage(format!("Invalid hex management key: {e}")))?;
+        .map_err(|_| RotateError::Usage("Invalid hex management key".to_string()))?;
     Ok(Zeroizing::new(bytes))
+}
+
+fn is_slot_empty_error(err: &yubikit::piv::PivError) -> bool {
+    matches!(
+        err,
+        yubikit::piv::PivError::Connection(yubikit::smartcard::SmartCardError::Apdu { sw, .. })
+            if matches!(
+                yubikit::smartcard::Sw::from_u16(*sw),
+                Some(
+                    yubikit::smartcard::Sw::ReferenceDataNotFound
+                        | yubikit::smartcard::Sw::FileNotFound
+                )
+            )
+    )
+}
+
+fn parse_import_bundle(
+    data: &[u8],
+    file_password: Option<&Zeroizing<String>>,
+    spec: Option<&PivKeySpec>,
+) -> Result<(PrivateKey, Vec<u8>, PinPolicy, TouchPolicy), RotateError> {
+    let pw = file_password.map(|p| p.as_str());
+    let key_der = Zeroizing::new(
+        load_private_key(data, pw)
+            .map_err(|e| RotateError::Usage(format!("Failed to load private key: {e}")))?,
+    );
+    let cert_der = load_certificate(data, pw)
+        .map_err(|e| RotateError::Usage(format!("Failed to load certificate: {e}")))?;
+    let private_key = PrivateKey::from_pkcs8(&key_der)
+        .map_err(|_| RotateError::Usage("Could not parse PKCS#8 private key".into()))?;
+    let pin_policy = parse_pin_policy(spec.and_then(|s| s.pin_policy.as_deref()))?;
+    let touch_policy = parse_touch_policy(spec.and_then(|s| s.touch_policy.as_deref()))?;
+    Ok((private_key, cert_der, pin_policy, touch_policy))
+}
+
+fn decode_raw_oath_key(secret: &Zeroizing<String>) -> Result<Option<yubikit::oath::OathAccessKey>, RotateError> {
+    let Some(hex_key) = secret.strip_prefix(OATH_RAW_KEY_PREFIX) else {
+        return Ok(None);
+    };
+    let raw = Zeroizing::new(
+        hex::decode(hex_key)
+            .map_err(|_| RotateError::Usage("Invalid hex OATH fallback key".to_string()))?,
+    );
+    let key = yubikit::oath::OathAccessKey::new(&raw)
+        .map_err(|e| RotateError::Usage(format!("Invalid OATH fallback key: {e}")))?;
+    Ok(Some(key))
+}
+
+fn resolve_oath_access_key(
+    session: &OathSession<impl SmartCardConnection>,
+    secret: &Zeroizing<String>,
+) -> Result<yubikit::oath::OathAccessKey, RotateError> {
+    if let Some(raw_key) = decode_raw_oath_key(secret)? {
+        Ok(raw_key)
+    } else {
+        Ok(session.derive_key(secret.as_str()))
+    }
+}
+
+fn build_enabled_capabilities_map(
+    supported: &HashMap<Transport, Capability>,
+    current_enabled: &HashMap<Transport, Capability>,
+    usb_enabled: &[String],
+    nfc_enabled: &[String],
+) -> Result<HashMap<Transport, Capability>, RotateError> {
+    if usb_enabled.is_empty() {
+        return Err(RotateError::Usage(
+            "Refusing to write empty USB application capabilities".to_string(),
+        ));
+    }
+    let supports_usb = supported
+        .get(&Transport::Usb)
+        .is_some_and(|c| *c != Capability::NONE)
+        || current_enabled.contains_key(&Transport::Usb);
+    let supports_nfc = supported
+        .get(&Transport::Nfc)
+        .is_some_and(|c| *c != Capability::NONE)
+        || current_enabled.contains_key(&Transport::Nfc);
+
+    let mut enabled_capabilities = HashMap::new();
+    if supports_usb {
+        let usb_cap = capabilities_from_names(usb_enabled)?;
+        if usb_cap == Capability::NONE {
+            return Err(RotateError::Usage(
+                "Refusing to write empty USB capability mask".to_string(),
+            ));
+        }
+        enabled_capabilities.insert(Transport::Usb, usb_cap);
+    }
+    if supports_nfc {
+        let nfc_cap = capabilities_from_names(nfc_enabled)?;
+        enabled_capabilities.insert(Transport::Nfc, nfc_cap);
+    }
+    Ok(enabled_capabilities)
 }
 
 /// Authenticates the PIV management key and optionally verifies the PIN.
@@ -741,9 +835,25 @@ impl HardwareOps for YubiKitHardwareOps {
         for id in 0x82u8..=0x95u8 {
             let slot = slot_from_u8(id)?;
             let has_key = if session.version() >= Version(5, 3, 0) {
-                session.get_slot_metadata(slot).is_ok()
+                match session.get_slot_metadata(slot) {
+                    Ok(_) => true,
+                    Err(err) if is_slot_empty_error(&err) => false,
+                    Err(err) => {
+                        return Err(RotateError::Hardware(format!(
+                            "Failed to inspect retired PIV slot 0x{id:02X}: {err}"
+                        )));
+                    }
+                }
             } else {
-                session.get_certificate(slot).is_ok()
+                match session.get_certificate(slot) {
+                    Ok(_) => true,
+                    Err(err) if is_slot_empty_error(&err) => false,
+                    Err(err) => {
+                        return Err(RotateError::Hardware(format!(
+                            "Failed to read retired PIV slot 0x{id:02X}: {err}"
+                        )));
+                    }
+                }
             };
             if has_key {
                 occupied.push(id);
@@ -874,6 +984,16 @@ impl HardwareOps for YubiKitHardwareOps {
             .map_err(|e| RotateError::Hardware(format!("Failed to store certificate: {e}")))
     }
 
+    fn piv_validate_import(
+        &self,
+        data: &[u8],
+        file_password: Option<&Zeroizing<String>>,
+        spec: Option<&PivKeySpec>,
+    ) -> Result<(), RotateError> {
+        let _ = parse_import_bundle(data, file_password, spec)?;
+        Ok(())
+    }
+
     fn piv_import_key_and_cert(
         &mut self,
         serial: u32,
@@ -884,15 +1004,8 @@ impl HardwareOps for YubiKitHardwareOps {
         mgmt_key: Option<&Zeroizing<String>>,
         pin: Option<&Zeroizing<String>>,
     ) -> Result<(), RotateError> {
-        let pw = file_password.map(|p| p.as_str());
-        let key_der = load_private_key(data, pw)
-            .map_err(|e| RotateError::Usage(format!("Failed to load private key: {e}")))?;
-        let cert_der = load_certificate(data, pw)
-            .map_err(|e| RotateError::Usage(format!("Failed to load certificate: {e}")))?;
-        let private_key = PrivateKey::from_pkcs8(&key_der)
-            .map_err(|_| RotateError::Usage("Could not parse PKCS#8 private key".into()))?;
-        let pin_policy = parse_pin_policy(spec.and_then(|s| s.pin_policy.as_deref()))?;
-        let touch_policy = parse_touch_policy(spec.and_then(|s| s.touch_policy.as_deref()))?;
+        let (private_key, cert_der, pin_policy, touch_policy) =
+            parse_import_bundle(data, file_password, spec)?;
 
         let mut session = self.open_piv(serial)?;
         let pin_verified = authenticate_piv(&mut session, mgmt_key, pin)?;
@@ -908,10 +1021,15 @@ impl HardwareOps for YubiKitHardwareOps {
 
     fn fido_pin_retries(&mut self, serial: u32) -> Result<u32, RotateError> {
         let mut client_pin = self.open_client_pin(serial)?;
-        let (retries, _) = client_pin
-            .get_pin_retries()
-            .map_err(|e| RotateError::Hardware(format!("Failed to read FIDO2 PIN retries: {e}")))?;
-        Ok(retries)
+        match client_pin.get_pin_retries() {
+            Ok((retries, _)) => Ok(retries),
+            Err(yubikit::ctap2::Ctap2Error::StatusError(yubikit::ctap2::CtapStatus::PinNotSet)) => {
+                Err(RotateError::Hardware("FIDO2 PIN is not set".into()))
+            }
+            Err(e) => Err(RotateError::Hardware(format!(
+                "Failed to read FIDO2 PIN retries: {e}"
+            ))),
+        }
     }
 
     fn fido_set_pin(&mut self, serial: u32, new_pin: &Zeroizing<String>) -> Result<(), RotateError> {
@@ -939,6 +1057,11 @@ impl HardwareOps for YubiKitHardwareOps {
             .map_err(|e| RotateError::Hardware(format!("Failed to change FIDO2 PIN: {e}")))
     }
 
+    fn oath_device_id(&mut self, serial: u32) -> Result<String, RotateError> {
+        let session = self.open_oath(serial)?;
+        Ok(session.device_id().to_string())
+    }
+
     fn oath_has_key(&mut self, serial: u32) -> Result<bool, RotateError> {
         let session = self.open_oath(serial)?;
         Ok(session.has_key())
@@ -950,7 +1073,7 @@ impl HardwareOps for YubiKitHardwareOps {
         password: &Zeroizing<String>,
     ) -> Result<bool, RotateError> {
         let mut session = self.open_oath(serial)?;
-        let key = session.derive_key(password.as_str());
+        let key = resolve_oath_access_key(&session, password)?;
         match session.validate(&key) {
             Ok(()) => Ok(true),
             Err(yubikit::oath::OathError::WrongMac) => Ok(false),
@@ -971,12 +1094,12 @@ impl HardwareOps for YubiKitHardwareOps {
             let current = current_password.ok_or_else(|| {
                 RotateError::MissingInput("Current OATH password required".into())
             })?;
-            let current_key = session.derive_key(current.as_str());
+            let current_key = resolve_oath_access_key(&session, current)?;
             session.validate(&current_key).map_err(|e| {
                 RotateError::Hardware(format!("Current OATH password validation failed: {e}"))
             })?;
         }
-        let new_key = session.derive_key(new_password.as_str());
+        let new_key = resolve_oath_access_key(&session, new_password)?;
         session
             .set_key(&new_key)
             .map_err(|e| RotateError::Hardware(format!("Failed to set OATH password: {e}")))
@@ -989,7 +1112,7 @@ impl HardwareOps for YubiKitHardwareOps {
     ) -> Result<(), RotateError> {
         let mut session = self.open_oath(serial)?;
         if session.locked() {
-            let current_key = session.derive_key(current_password.as_str());
+            let current_key = resolve_oath_access_key(&session, current_password)?;
             session.validate(&current_key).map_err(|e| {
                 RotateError::Hardware(format!("Current OATH password validation failed: {e}"))
             })?;
@@ -1009,7 +1132,7 @@ impl HardwareOps for YubiKitHardwareOps {
             let pw = password.ok_or_else(|| {
                 RotateError::MissingInput("OATH password required to list accounts".into())
             })?;
-            let key = session.derive_key(pw.as_str());
+            let key = resolve_oath_access_key(&session, pw)?;
             session.validate(&key).map_err(|e| {
                 RotateError::Hardware(format!("OATH password validation failed: {e}"))
             })?;
@@ -1026,11 +1149,19 @@ impl HardwareOps for YubiKitHardwareOps {
         usb_enabled: &[String],
         nfc_enabled: &[String],
     ) -> Result<(), RotateError> {
-        let usb_cap = capabilities_from_names(usb_enabled)?;
-        let nfc_cap = capabilities_from_names(nfc_enabled)?;
-        let mut enabled_capabilities = HashMap::new();
-        enabled_capabilities.insert(Transport::Usb, usb_cap);
-        enabled_capabilities.insert(Transport::Nfc, nfc_cap);
+        let dev = self.find_device(serial)?;
+        let info = dev.info();
+        let enabled_capabilities = build_enabled_capabilities_map(
+            &info.supported_capabilities,
+            &info.config.enabled_capabilities,
+            usb_enabled,
+            nfc_enabled,
+        )?;
+        if enabled_capabilities.is_empty() {
+            return Err(RotateError::Hardware(format!(
+                "Device {serial} does not report writable USB/NFC capabilities"
+            )));
+        }
         let config = DeviceConfig {
             enabled_capabilities,
             auto_eject_timeout: None,
@@ -1038,7 +1169,6 @@ impl HardwareOps for YubiKitHardwareOps {
             device_flags: None,
             nfc_restricted: None,
         };
-        let dev = self.find_device(serial)?;
         let conn = dev
             .open_smartcard()
             .map_err(|e| RotateError::Hardware(format!("Failed to open smartcard: {e}")))?;
@@ -1114,6 +1244,82 @@ mod tests {
         );
         assert_eq!(parse_capability("piv").unwrap(), Capability::PIV);
         assert!(parse_capability("unknown-app").is_err());
+    }
+
+    #[test]
+    fn test_decode_mgmt_key_hex_scrubs_invalid_characters() {
+        let bad = Zeroizing::new("zz0102".to_string());
+        let err = decode_mgmt_key_hex(&bad).unwrap_err();
+        assert_eq!(err.to_string(), "Usage error: Invalid hex management key");
+        assert!(!err.to_string().contains('z'));
+    }
+
+    #[test]
+    fn test_is_slot_empty_error_only_matches_not_found_status_words() {
+        use yubikit::piv::PivError;
+        use yubikit::smartcard::{SmartCardError, Sw};
+
+        let ref_not_found = PivError::Connection(SmartCardError::Apdu {
+            sw: Sw::ReferenceDataNotFound as u16,
+            data: vec![],
+        });
+        let file_not_found = PivError::Connection(SmartCardError::Apdu {
+            sw: Sw::FileNotFound as u16,
+            data: vec![],
+        });
+        let auth_err = PivError::Connection(SmartCardError::Apdu {
+            sw: 0x6982,
+            data: vec![],
+        });
+        assert!(is_slot_empty_error(&ref_not_found));
+        assert!(is_slot_empty_error(&file_not_found));
+        assert!(!is_slot_empty_error(&auth_err));
+        assert!(!is_slot_empty_error(&PivError::InvalidData("bad".into())));
+    }
+
+    #[test]
+    fn test_decode_raw_oath_key_handles_prefix_and_plaintext() {
+        let plain = Zeroizing::new("my-password".to_string());
+        assert!(decode_raw_oath_key(&plain).unwrap().is_none());
+
+        let raw_hex = Zeroizing::new(format!(
+            "{OATH_RAW_KEY_PREFIX}00112233445566778899aabbccddeeff"
+        ));
+        let key = decode_raw_oath_key(&raw_hex).unwrap().expect("raw key");
+        assert_eq!(
+            key.expose_secret(),
+            &[
+                0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd,
+                0xee, 0xff
+            ]
+        );
+
+        let bad_hex = Zeroizing::new(format!("{OATH_RAW_KEY_PREFIX}zzzz"));
+        let err = decode_raw_oath_key(&bad_hex).unwrap_err();
+        assert!(!err.to_string().contains('z'));
+    }
+
+    #[test]
+    fn test_build_enabled_capabilities_map_skips_absent_nfc_and_rejects_empty_usb() {
+        let mut supported = HashMap::new();
+        supported.insert(Transport::Usb, Capability::PIV | Capability::FIDO2);
+        let mut current = HashMap::new();
+        current.insert(Transport::Usb, Capability::PIV);
+
+        let map = build_enabled_capabilities_map(
+            &supported,
+            &current,
+            &["PIV".into(), "FIDO2".into()],
+            &["PIV".into()],
+        )
+        .unwrap();
+        assert_eq!(
+            map.get(&Transport::Usb).copied(),
+            Some(Capability::PIV | Capability::FIDO2)
+        );
+        assert!(!map.contains_key(&Transport::Nfc));
+
+        assert!(build_enabled_capabilities_map(&supported, &current, &[], &[]).is_err());
     }
 
     #[test]

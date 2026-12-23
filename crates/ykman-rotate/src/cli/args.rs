@@ -300,6 +300,9 @@ pub struct DeviceSwapArgs {
     /// Mirror public PIV certificates where keys already exist on destination.
     #[arg(long)]
     pub mirror_piv_certs: bool,
+
+    #[command(flatten)]
+    pub auth: PivAuthArgs,
 }
 
 /// Arguments for `ykman-rotate rollback [id]`.

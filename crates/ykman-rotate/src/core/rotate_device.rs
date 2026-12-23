@@ -1,6 +1,7 @@
 //! Physical YubiKey registry, parity diff computation, and non-destructive device swap engine.
 
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 use crate::core::hardware::{DeviceSnapshot, HardwareOps, PivSlot};
 use crate::core::store::{DeviceRecord, DeviceRole, RotateState, RotationRecord, RotationStatus};
@@ -24,6 +25,8 @@ pub struct DeviceSwapOptions {
     pub to: String,
     pub mirror_config: bool,
     pub mirror_piv_certs: bool,
+    pub pin: Option<Zeroizing<String>>,
+    pub mgmt_key: Option<Zeroizing<String>>,
     pub dry_run: bool,
     pub now_rfc3339: String,
 }
@@ -73,6 +76,16 @@ fn missing_strings_ci(from: &[String], to: &[String]) -> Vec<String> {
         }
     }
     missing
+}
+
+fn union_strings_ci(base: &[String], extra: &[String]) -> Vec<String> {
+    let mut merged = Vec::new();
+    for item in base.iter().chain(extra.iter()) {
+        if !merged.iter().any(|m: &String| m.eq_ignore_ascii_case(item)) {
+            merged.push(item.clone());
+        }
+    }
+    merged
 }
 
 /// Looks up a registered device record by decimal serial number or exact label.
@@ -221,7 +234,12 @@ pub fn swap_devices(
         (true, saved)
     };
 
-    let diff = compute_parity_diff(&from_snapshot, &to_snapshot);
+    let mut diff = compute_parity_diff(&from_snapshot, &to_snapshot);
+    if opts.mirror_piv_certs && from_offline {
+        diff.manual_checklist.push(format!(
+            "WARNING: --mirror-piv-certs was skipped because source device {from_serial} is offline; reconnect it or re-enroll PIV certificates manually"
+        ));
+    }
 
     if opts.dry_run {
         return Ok(DeviceSwapResult {
@@ -237,31 +255,65 @@ pub fn swap_devices(
     }
 
     // Never wipe or mutate `from_serial`.
-    let (mirrored_config, mirrored_usb_prev, mirrored_nfc_prev) = if opts.mirror_config {
-        let prev_usb = to_snapshot.usb_enabled.clone();
-        let prev_nfc = to_snapshot.nfc_enabled.clone();
-        hw.mgmt_set_enabled_apps(
-            to_serial,
-            &from_snapshot.usb_enabled,
-            &from_snapshot.nfc_enabled,
-        )?;
-        (true, Some(prev_usb), Some(prev_nfc))
-    } else {
-        (false, None, None)
-    };
+    let (mirrored_config, mirrored_usb_prev, mirrored_nfc_prev, mirrored_usb_new, mirrored_nfc_new) =
+        if opts.mirror_config {
+            let merged_usb = union_strings_ci(&to_snapshot.usb_enabled, &from_snapshot.usb_enabled);
+            let merged_nfc = union_strings_ci(&to_snapshot.nfc_enabled, &from_snapshot.nfc_enabled);
+            if merged_usb.is_empty() {
+                return Err(RotateError::SafetyGuardBlocked(
+                    "Refusing to write empty USB application capabilities during mirror".into(),
+                ));
+            }
+            if diff.usb_missing_on_to.is_empty() && diff.nfc_missing_on_to.is_empty() {
+                (false, None, None, None, None)
+            } else {
+                let prev_usb = to_snapshot.usb_enabled.clone();
+                let prev_nfc = to_snapshot.nfc_enabled.clone();
+                hw.mgmt_set_enabled_apps(to_serial, &merged_usb, &merged_nfc)?;
+                (
+                    true,
+                    Some(prev_usb),
+                    Some(prev_nfc),
+                    Some(merged_usb),
+                    Some(merged_nfc),
+                )
+            }
+        } else {
+            (false, None, None, None, None)
+        };
 
     let mut mirrored_piv_certs = Vec::new();
     if opts.mirror_piv_certs && !from_offline {
         for slot in &diff.piv_slots_missing_on_to {
             if let Some(pem) = hw.piv_export_cert_pem(from_serial, *slot)? {
-                hw.piv_put_cert_pem(to_serial, *slot, &pem, None, None)?;
+                hw.piv_put_cert_pem(
+                    to_serial,
+                    *slot,
+                    &pem,
+                    opts.mgmt_key.as_ref(),
+                    opts.pin.as_ref(),
+                )?;
                 mirrored_piv_certs.push(*slot);
             }
         }
     }
 
     let updated_to_snapshot = if mirrored_config || !mirrored_piv_certs.is_empty() {
-        hw.snapshot(to_serial)?
+        match hw.snapshot(to_serial) {
+            Ok(snap) => snap,
+            Err(_) => {
+                // Writing USB/NFC config reboots the token; preserve the swap record even if
+                // re-enumeration has not completed yet.
+                let mut fallback = to_snapshot;
+                if let Some(usb) = mirrored_usb_new {
+                    fallback.usb_enabled = usb;
+                }
+                if let Some(nfc) = mirrored_nfc_new {
+                    fallback.nfc_enabled = nfc;
+                }
+                fallback
+            }
+        }
     } else {
         to_snapshot
     };
@@ -465,6 +517,8 @@ mod tests {
                 to: "new".into(),
                 mirror_config: false,
                 mirror_piv_certs: false,
+                pin: None,
+                mgmt_key: None,
                 dry_run: false,
                 now_rfc3339: LATER.into(),
             },
@@ -551,6 +605,8 @@ mod tests {
                 to: "spare".into(),
                 mirror_config: false,
                 mirror_piv_certs: false,
+                pin: None,
+                mgmt_key: None,
                 dry_run: false,
                 now_rfc3339: LATER.into(),
             },
@@ -594,6 +650,8 @@ mod tests {
                 to: "spare".into(),
                 mirror_config: false,
                 mirror_piv_certs: false,
+                pin: None,
+                mgmt_key: None,
                 dry_run: false,
                 now_rfc3339: LATER.into(),
             },
@@ -645,6 +703,8 @@ mod tests {
                 to: "22222222".into(),
                 mirror_config: true,
                 mirror_piv_certs: false,
+                pin: None,
+                mgmt_key: None,
                 dry_run: false,
                 now_rfc3339: LATER.into(),
             },
@@ -654,7 +714,7 @@ mod tests {
         assert!(result.mirrored_config);
         let to_after = hw.device(22222222).unwrap();
         assert_eq!(to_after.usb_enabled, vec!["PIV", "FIDO2", "OpenPGP"]);
-        assert_eq!(to_after.nfc_enabled, vec!["PIV", "OATH"]);
+        assert_eq!(to_after.nfc_enabled, vec!["FIDO2", "PIV", "OATH"]);
 
         let rec = state.rotations.last().unwrap();
         assert_eq!(rec.mirrored_usb_prev, Some(vec!["PIV".into()]));
@@ -702,6 +762,8 @@ mod tests {
                 to: "new".into(),
                 mirror_config: true,
                 mirror_piv_certs: true,
+                pin: None,
+                mgmt_key: None,
                 dry_run: true,
                 now_rfc3339: LATER.into(),
             },
@@ -717,5 +779,232 @@ mod tests {
         // Neither state nor hardware changed.
         assert_eq!(state, state_before);
         assert_eq!(hw.device(22222222).unwrap().usb_enabled, vec!["PIV"]);
+    }
+
+    #[test]
+    fn test_swap_devices_mirror_config_rejects_empty_usb_union() {
+        let mut hw = MockHardwareOps::new();
+        let mut from_dev = MockDevice::new(11111111, (5, 7, 1));
+        from_dev.usb_enabled.clear();
+        hw.insert_device(from_dev);
+        let mut to_dev = MockDevice::new(22222222, (5, 7, 1));
+        to_dev.usb_enabled.clear();
+        hw.insert_device(to_dev);
+
+        let mut state = RotateState::default();
+        let err = swap_devices(
+            &mut hw,
+            &mut state,
+            DeviceSwapOptions {
+                from: "11111111".into(),
+                to: "22222222".into(),
+                mirror_config: true,
+                mirror_piv_certs: false,
+                pin: None,
+                mgmt_key: None,
+                dry_run: false,
+                now_rfc3339: LATER.into(),
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, RotateError::SafetyGuardBlocked(_)));
+        assert_eq!(err.exit_code(), 3);
+    }
+
+    struct PostMirrorSnapshotFailHw {
+        inner: MockHardwareOps,
+        mirrored: bool,
+    }
+
+    impl HardwareOps for PostMirrorSnapshotFailHw {
+        fn list_connected_serials(&mut self) -> Result<Vec<u32>, RotateError> {
+            self.inner.list_connected_serials()
+        }
+        fn snapshot(&mut self, serial: u32) -> Result<DeviceSnapshot, RotateError> {
+            if self.mirrored && serial == 22222222 {
+                return Err(RotateError::Hardware("device rebooting".into()));
+            }
+            self.inner.snapshot(serial)
+        }
+        fn piv_pin_retries(&mut self, serial: u32) -> Result<u32, RotateError> {
+            self.inner.piv_pin_retries(serial)
+        }
+        fn piv_puk_retries(&mut self, serial: u32) -> Result<u32, RotateError> {
+            self.inner.piv_puk_retries(serial)
+        }
+        fn piv_mgmt_key_info(&mut self, serial: u32) -> Result<crate::core::hardware::PivMgmtKeyInfo, RotateError> {
+            self.inner.piv_mgmt_key_info(serial)
+        }
+        fn piv_change_pin(&mut self, serial: u32, old_pin: &Zeroizing<String>, new_pin: &Zeroizing<String>) -> Result<(), RotateError> {
+            self.inner.piv_change_pin(serial, old_pin, new_pin)
+        }
+        fn piv_change_puk(&mut self, serial: u32, old_puk: &Zeroizing<String>, new_puk: &Zeroizing<String>) -> Result<(), RotateError> {
+            self.inner.piv_change_puk(serial, old_puk, new_puk)
+        }
+        fn piv_set_mgmt_key(&mut self, serial: u32, auth_mgmt_key: Option<&Zeroizing<String>>, auth_pin: Option<&Zeroizing<String>>, new_key: &Zeroizing<String>, key_type: crate::core::hardware::MgmtKeyType, touch_required: bool, store_pin_protected: bool) -> Result<(), RotateError> {
+            self.inner.piv_set_mgmt_key(serial, auth_mgmt_key, auth_pin, new_key, key_type, touch_required, store_pin_protected)
+        }
+        fn piv_export_cert_pem(&mut self, serial: u32, slot: PivSlot) -> Result<Option<String>, RotateError> {
+            self.inner.piv_export_cert_pem(serial, slot)
+        }
+        fn piv_occupied_retired_slots(&mut self, serial: u32) -> Result<Vec<u8>, RotateError> {
+            self.inner.piv_occupied_retired_slots(serial)
+        }
+        fn piv_move_key(&mut self, serial: u32, from_slot: u8, to_slot: u8, mgmt_key: Option<&Zeroizing<String>>, pin: Option<&Zeroizing<String>>) -> Result<(), RotateError> {
+            self.inner.piv_move_key(serial, from_slot, to_slot, mgmt_key, pin)
+        }
+        fn piv_delete_key(&mut self, serial: u32, slot: u8, mgmt_key: Option<&Zeroizing<String>>, pin: Option<&Zeroizing<String>>) -> Result<(), RotateError> {
+            self.inner.piv_delete_key(serial, slot, mgmt_key, pin)
+        }
+        fn piv_generate_key(&mut self, serial: u32, slot: PivSlot, spec: &crate::core::hardware::PivKeySpec, mgmt_key: Option<&Zeroizing<String>>, pin: Option<&Zeroizing<String>>) -> Result<(), RotateError> {
+            self.inner.piv_generate_key(serial, slot, spec, mgmt_key, pin)
+        }
+        fn piv_generate_self_signed_cert(&mut self, serial: u32, slot: PivSlot, subject: &str, valid_days: u32, mgmt_key: Option<&Zeroizing<String>>, pin: Option<&Zeroizing<String>>, now_rfc3339: &str) -> Result<String, RotateError> {
+            self.inner.piv_generate_self_signed_cert(serial, slot, subject, valid_days, mgmt_key, pin, now_rfc3339)
+        }
+        fn piv_generate_csr(&mut self, serial: u32, slot: PivSlot, subject: &str, mgmt_key: Option<&Zeroizing<String>>, pin: Option<&Zeroizing<String>>) -> Result<String, RotateError> {
+            self.inner.piv_generate_csr(serial, slot, subject, mgmt_key, pin)
+        }
+        fn piv_put_cert_pem(&mut self, serial: u32, slot: PivSlot, cert_pem: &str, mgmt_key: Option<&Zeroizing<String>>, pin: Option<&Zeroizing<String>>) -> Result<(), RotateError> {
+            self.inner.piv_put_cert_pem(serial, slot, cert_pem, mgmt_key, pin)
+        }
+        fn piv_import_key_and_cert(&mut self, serial: u32, slot: PivSlot, data: &[u8], file_password: Option<&Zeroizing<String>>, spec: Option<&crate::core::hardware::PivKeySpec>, mgmt_key: Option<&Zeroizing<String>>, pin: Option<&Zeroizing<String>>) -> Result<(), RotateError> {
+            self.inner.piv_import_key_and_cert(serial, slot, data, file_password, spec, mgmt_key, pin)
+        }
+        fn fido_pin_retries(&mut self, serial: u32) -> Result<u32, RotateError> {
+            self.inner.fido_pin_retries(serial)
+        }
+        fn fido_set_pin(&mut self, serial: u32, new_pin: &Zeroizing<String>) -> Result<(), RotateError> {
+            self.inner.fido_set_pin(serial, new_pin)
+        }
+        fn fido_change_pin(&mut self, serial: u32, old_pin: &Zeroizing<String>, new_pin: &Zeroizing<String>) -> Result<(), RotateError> {
+            self.inner.fido_change_pin(serial, old_pin, new_pin)
+        }
+        fn oath_device_id(&mut self, serial: u32) -> Result<String, RotateError> {
+            self.inner.oath_device_id(serial)
+        }
+        fn oath_has_key(&mut self, serial: u32) -> Result<bool, RotateError> {
+            self.inner.oath_has_key(serial)
+        }
+        fn oath_validate_key(&mut self, serial: u32, password: &Zeroizing<String>) -> Result<bool, RotateError> {
+            self.inner.oath_validate_key(serial, password)
+        }
+        fn oath_set_key(&mut self, serial: u32, current_password: Option<&Zeroizing<String>>, new_password: &Zeroizing<String>) -> Result<(), RotateError> {
+            self.inner.oath_set_key(serial, current_password, new_password)
+        }
+        fn oath_unset_key(&mut self, serial: u32, current_password: &Zeroizing<String>) -> Result<(), RotateError> {
+            self.inner.oath_unset_key(serial, current_password)
+        }
+        fn oath_list_accounts(&mut self, serial: u32, password: Option<&Zeroizing<String>>) -> Result<Vec<String>, RotateError> {
+            self.inner.oath_list_accounts(serial, password)
+        }
+        fn mgmt_set_enabled_apps(&mut self, serial: u32, usb_enabled: &[String], nfc_enabled: &[String]) -> Result<(), RotateError> {
+            self.mirrored = true;
+            self.inner.mgmt_set_enabled_apps(serial, usb_enabled, nfc_enabled)
+        }
+    }
+
+    #[test]
+    fn test_swap_devices_mirror_config_post_reboot_snapshot_fallback() {
+        let mut inner = MockHardwareOps::new();
+        let mut from_dev = MockDevice::new(11111111, (5, 7, 1));
+        from_dev.usb_enabled = vec!["PIV".into(), "FIDO2".into(), "OATH".into()];
+        inner.insert_device(from_dev);
+        let mut to_dev = MockDevice::new(22222222, (5, 7, 1));
+        to_dev.usb_enabled = vec!["PIV".into()];
+        inner.insert_device(to_dev);
+
+        let mut hw = PostMirrorSnapshotFailHw {
+            inner,
+            mirrored: false,
+        };
+        let mut state = RotateState::default();
+        let res = swap_devices(
+            &mut hw,
+            &mut state,
+            DeviceSwapOptions {
+                from: "11111111".into(),
+                to: "22222222".into(),
+                mirror_config: true,
+                mirror_piv_certs: false,
+                pin: None,
+                mgmt_key: None,
+                dry_run: false,
+                now_rfc3339: LATER.into(),
+            },
+        )
+        .unwrap();
+        assert!(res.mirrored_config);
+        assert_eq!(state.rotations.len(), 1);
+        assert_eq!(state.rotations[0].mirrored_usb_prev, Some(vec!["PIV".into()]));
+        let to_rec = resolve_device_record(&state, "22222222").unwrap();
+        assert_eq!(to_rec.snapshot.usb_enabled, vec!["PIV", "FIDO2", "OATH"]);
+    }
+
+    #[test]
+    fn test_swap_devices_mirror_piv_certs_passes_auth_and_warns_when_offline() {
+        let mut hw = MockHardwareOps::new();
+        let mut from_dev = MockDevice::new(11111111, (5, 7, 1));
+        let pem = "-----BEGIN CERTIFICATE-----\nMIRROR\n-----END CERTIFICATE-----\n";
+        from_dev
+            .piv_certs
+            .insert(PivSlot::Auth9a, (sample_cert(PivSlot::Auth9a), pem.into()));
+        hw.insert_device(from_dev);
+        let to_dev = MockDevice::new(22222222, (5, 7, 1));
+        hw.insert_device(to_dev);
+
+        let mut state = RotateState::default();
+        let res = swap_devices(
+            &mut hw,
+            &mut state,
+            DeviceSwapOptions {
+                from: "11111111".into(),
+                to: "22222222".into(),
+                mirror_config: false,
+                mirror_piv_certs: true,
+                pin: None,
+                mgmt_key: Some(Zeroizing::new(
+                    "010203040506070801020304050607080102030405060708".into(),
+                )),
+                dry_run: false,
+                now_rfc3339: LATER.into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(res.mirrored_piv_certs, vec![PivSlot::Auth9a]);
+        assert_eq!(
+            hw.piv_export_cert_pem(22222222, PivSlot::Auth9a)
+                .unwrap()
+                .as_deref(),
+            Some(pem)
+        );
+
+        // Offline source emits explicit warning rather than silently no-oping.
+        let mut offline_hw = MockHardwareOps::new();
+        offline_hw.insert_device(MockDevice::new(22222222, (5, 7, 1)));
+        let offline_res = swap_devices(
+            &mut offline_hw,
+            &mut state,
+            DeviceSwapOptions {
+                from: "11111111".into(),
+                to: "22222222".into(),
+                mirror_config: false,
+                mirror_piv_certs: true,
+                pin: None,
+                mgmt_key: None,
+                dry_run: false,
+                now_rfc3339: LATER.into(),
+            },
+        )
+        .unwrap();
+        assert!(offline_res.from_offline);
+        assert!(offline_res.mirrored_piv_certs.is_empty());
+        assert!(
+            offline_res
+                .diff
+                .manual_checklist
+                .iter()
+                .any(|item| item.contains("WARNING") && item.contains("--mirror-piv-certs"))
+        );
     }
 }

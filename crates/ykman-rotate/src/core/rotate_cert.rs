@@ -1,6 +1,7 @@
 //! PIV certificate and key rotation engine with 5.7+ retired-slot backup.
 
-use std::path::PathBuf;
+use std::fs::OpenOptions;
+use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use zeroize::Zeroizing;
@@ -103,6 +104,59 @@ pub fn select_free_retired_slot(occupied: &[u8]) -> Option<u8> {
     (RETIRED_SLOT_START..=RETIRED_SLOT_END).find(|slot| !occupied.contains(slot))
 }
 
+fn validate_csr_out_path(path: &Path) -> Result<(), RotateError> {
+    if path.is_dir() {
+        return Err(RotateError::Io(std::io::Error::new(
+            std::io::ErrorKind::IsADirectory,
+            format!("CSR output path '{}' is a directory", path.display()),
+        )));
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let meta = std::fs::metadata(parent).map_err(|err| {
+        RotateError::Io(std::io::Error::new(
+            err.kind(),
+            format!(
+                "CSR output directory '{}' is not accessible: {err}",
+                parent.display()
+            ),
+        ))
+    })?;
+    if !meta.is_dir() {
+        return Err(RotateError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotADirectory,
+            format!(
+                "CSR output parent '{}' is not a directory",
+                parent.display()
+            ),
+        )));
+    }
+    let mut nonce = [0u8; 4];
+    getrandom::fill(&mut nonce)
+        .map_err(|err| RotateError::Hardware(format!("OS randomness failure: {err}")))?;
+    let probe = parent.join(format!(
+        ".ykman-rotate-csr-probe-{}-{}",
+        std::process::id(),
+        hex::encode(nonce)
+    ));
+    match OpenOptions::new().write(true).create_new(true).open(&probe) {
+        Ok(file) => {
+            drop(file);
+            let _ = std::fs::remove_file(&probe);
+            Ok(())
+        }
+        Err(err) => Err(RotateError::Io(std::io::Error::new(
+            err.kind(),
+            format!(
+                "CSR output directory '{}' is not writable: {err}",
+                parent.display()
+            ),
+        ))),
+    }
+}
+
 /// Rotates a PIV certificate/key pair in `opts.slot`.
 pub fn rotate_cert(
     hw: &mut dyn HardwareOps,
@@ -174,9 +228,23 @@ pub fn rotate_cert(
         });
     }
 
-    // Read import data before mutating hardware so missing/unreadable files fail cleanly.
+    // Pre-validate CSR output path and import file contents before staging or mutating hardware.
     let import_data = match &opts.mode {
-        CertRotateMode::Import { input_path, .. } => Some(Zeroizing::new(std::fs::read(input_path)?)),
+        CertRotateMode::Csr {
+            out_path: Some(path),
+            ..
+        } => {
+            validate_csr_out_path(path)?;
+            None
+        }
+        CertRotateMode::Import {
+            input_path,
+            file_password,
+        } => {
+            let data = Zeroizing::new(std::fs::read(input_path)?);
+            hw.piv_validate_import(&data, file_password.as_ref(), None)?;
+            Some(data)
+        }
         _ => None,
     };
 
@@ -188,6 +256,9 @@ pub fn rotate_cert(
         false
     };
 
+    let mut moved_to_retired: Option<u8> = None;
+    let mut slot_mutated = false;
+
     let hw_result = (|| -> Result<(RotationStatus, Option<String>, Option<String>), RotateError> {
         if let Some(dst_retired) = retired_slot {
             hw.piv_move_key(
@@ -197,6 +268,7 @@ pub fn rotate_cert(
                 auth_mgmt_key,
                 auth_pin,
             )?;
+            moved_to_retired = Some(dst_retired);
         }
 
         match opts.mode {
@@ -216,6 +288,7 @@ pub fn rotate_cert(
                     .or_else(|| existing_summary.as_ref().map(|c| c.subject.clone()))
                     .unwrap_or_else(|| default_subject(opts.slot));
                 hw.piv_generate_key(opts.serial, opts.slot, &spec, auth_mgmt_key, auth_pin)?;
+                slot_mutated = true;
                 hw.piv_generate_self_signed_cert(
                     opts.serial,
                     opts.slot,
@@ -243,6 +316,7 @@ pub fn rotate_cert(
                     .or_else(|| existing_summary.as_ref().map(|c| c.subject.clone()))
                     .unwrap_or_else(|| default_subject(opts.slot));
                 hw.piv_generate_key(opts.serial, opts.slot, &spec, auth_mgmt_key, auth_pin)?;
+                slot_mutated = true;
                 let pem =
                     hw.piv_generate_csr(opts.serial, opts.slot, &subj, auth_mgmt_key, auth_pin)?;
                 let path_str = if let Some(path) = out_path {
@@ -264,6 +338,7 @@ pub fn rotate_cert(
                     auth_mgmt_key,
                     auth_pin,
                 )?;
+                slot_mutated = true;
                 Ok((RotationStatus::Pending, None, None))
             }
         }
@@ -272,6 +347,44 @@ pub fn rotate_cert(
     let (status, csr_pem, csr_path) = match hw_result {
         Ok(res) => res,
         Err(err) => {
+            if let Some(dst_retired) = moved_to_retired {
+                if !slot_mutated
+                    && let Ok(()) = hw.piv_move_key(
+                        opts.serial,
+                        dst_retired,
+                        opts.slot.slot_id(),
+                        auth_mgmt_key,
+                        auth_pin,
+                    )
+                {
+                    if rollback_staged {
+                        let _ = secrets.delete_rollback(&rotation_id);
+                    }
+                    return Err(err);
+                }
+
+                // Either the active slot was already mutated or moving the archived key back failed.
+                // Keep the staged rollback entry and record a recoverable journal entry referencing `dst_retired`.
+                state.rotations.push(RotationRecord {
+                    id: rotation_id.clone(),
+                    created_at: opts.now_rfc3339.clone(),
+                    updated_at: opts.now_rfc3339,
+                    serial: opts.serial,
+                    target: CERT_TARGET.to_string(),
+                    slot: Some(opts.slot),
+                    status: RotationStatus::Pending,
+                    rollbackable: rollback_staged,
+                    retired_slot: Some(dst_retired),
+                    csr_path: None,
+                    previous_active_serial: None,
+                    mirrored_usb_prev: None,
+                    mirrored_nfc_prev: None,
+                });
+                return Err(RotateError::Hardware(format!(
+                    "{err}; previous key preserved in retired slot 0x{dst_retired:02X} (rotation '{rotation_id}' recorded for rollback)"
+                )));
+            }
+
             if rollback_staged {
                 let _ = secrets.delete_rollback(&rotation_id);
             }
@@ -834,6 +947,284 @@ mod tests {
                 .as_deref(),
             Some(OLD_CERT_PEM)
         );
+        assert!(state.rotations.is_empty());
+    }
+
+    struct FaultInjectingHw {
+        inner: MockHardwareOps,
+        fail_generate_key: bool,
+        fail_self_signed: bool,
+        fail_move_back: bool,
+        fail_validate_import: bool,
+    }
+
+    impl HardwareOps for FaultInjectingHw {
+        fn list_connected_serials(&mut self) -> Result<Vec<u32>, RotateError> {
+            self.inner.list_connected_serials()
+        }
+        fn snapshot(&mut self, serial: u32) -> Result<crate::core::hardware::DeviceSnapshot, RotateError> {
+            self.inner.snapshot(serial)
+        }
+        fn piv_pin_retries(&mut self, serial: u32) -> Result<u32, RotateError> {
+            self.inner.piv_pin_retries(serial)
+        }
+        fn piv_puk_retries(&mut self, serial: u32) -> Result<u32, RotateError> {
+            self.inner.piv_puk_retries(serial)
+        }
+        fn piv_mgmt_key_info(&mut self, serial: u32) -> Result<PivMgmtKeyInfo, RotateError> {
+            self.inner.piv_mgmt_key_info(serial)
+        }
+        fn piv_change_pin(&mut self, serial: u32, old_pin: &Zeroizing<String>, new_pin: &Zeroizing<String>) -> Result<(), RotateError> {
+            self.inner.piv_change_pin(serial, old_pin, new_pin)
+        }
+        fn piv_change_puk(&mut self, serial: u32, old_puk: &Zeroizing<String>, new_puk: &Zeroizing<String>) -> Result<(), RotateError> {
+            self.inner.piv_change_puk(serial, old_puk, new_puk)
+        }
+        fn piv_set_mgmt_key(&mut self, serial: u32, auth_mgmt_key: Option<&Zeroizing<String>>, auth_pin: Option<&Zeroizing<String>>, new_key: &Zeroizing<String>, key_type: MgmtKeyType, touch_required: bool, store_pin_protected: bool) -> Result<(), RotateError> {
+            self.inner.piv_set_mgmt_key(serial, auth_mgmt_key, auth_pin, new_key, key_type, touch_required, store_pin_protected)
+        }
+        fn piv_export_cert_pem(&mut self, serial: u32, slot: PivSlot) -> Result<Option<String>, RotateError> {
+            self.inner.piv_export_cert_pem(serial, slot)
+        }
+        fn piv_occupied_retired_slots(&mut self, serial: u32) -> Result<Vec<u8>, RotateError> {
+            self.inner.piv_occupied_retired_slots(serial)
+        }
+        fn piv_move_key(&mut self, serial: u32, from_slot: u8, to_slot: u8, mgmt_key: Option<&Zeroizing<String>>, pin: Option<&Zeroizing<String>>) -> Result<(), RotateError> {
+            if self.fail_move_back && (0x82..=0x95).contains(&from_slot) {
+                return Err(RotateError::Hardware("move-back failed".into()));
+            }
+            self.inner.piv_move_key(serial, from_slot, to_slot, mgmt_key, pin)
+        }
+        fn piv_delete_key(&mut self, serial: u32, slot: u8, mgmt_key: Option<&Zeroizing<String>>, pin: Option<&Zeroizing<String>>) -> Result<(), RotateError> {
+            self.inner.piv_delete_key(serial, slot, mgmt_key, pin)
+        }
+        fn piv_generate_key(&mut self, serial: u32, slot: PivSlot, spec: &PivKeySpec, mgmt_key: Option<&Zeroizing<String>>, pin: Option<&Zeroizing<String>>) -> Result<(), RotateError> {
+            if self.fail_generate_key {
+                return Err(RotateError::Hardware("keygen failed".into()));
+            }
+            self.inner.piv_generate_key(serial, slot, spec, mgmt_key, pin)
+        }
+        fn piv_generate_self_signed_cert(&mut self, serial: u32, slot: PivSlot, subject: &str, valid_days: u32, mgmt_key: Option<&Zeroizing<String>>, pin: Option<&Zeroizing<String>>, now_rfc3339: &str) -> Result<String, RotateError> {
+            if self.fail_self_signed {
+                return Err(RotateError::Hardware("self-signed failed".into()));
+            }
+            self.inner.piv_generate_self_signed_cert(serial, slot, subject, valid_days, mgmt_key, pin, now_rfc3339)
+        }
+        fn piv_generate_csr(&mut self, serial: u32, slot: PivSlot, subject: &str, mgmt_key: Option<&Zeroizing<String>>, pin: Option<&Zeroizing<String>>) -> Result<String, RotateError> {
+            self.inner.piv_generate_csr(serial, slot, subject, mgmt_key, pin)
+        }
+        fn piv_put_cert_pem(&mut self, serial: u32, slot: PivSlot, cert_pem: &str, mgmt_key: Option<&Zeroizing<String>>, pin: Option<&Zeroizing<String>>) -> Result<(), RotateError> {
+            self.inner.piv_put_cert_pem(serial, slot, cert_pem, mgmt_key, pin)
+        }
+        fn piv_validate_import(&self, data: &[u8], file_password: Option<&Zeroizing<String>>, spec: Option<&PivKeySpec>) -> Result<(), RotateError> {
+            if self.fail_validate_import {
+                return Err(RotateError::Usage("invalid import bundle".into()));
+            }
+            self.inner.piv_validate_import(data, file_password, spec)
+        }
+        fn piv_import_key_and_cert(&mut self, serial: u32, slot: PivSlot, data: &[u8], file_password: Option<&Zeroizing<String>>, spec: Option<&PivKeySpec>, mgmt_key: Option<&Zeroizing<String>>, pin: Option<&Zeroizing<String>>) -> Result<(), RotateError> {
+            self.inner.piv_import_key_and_cert(serial, slot, data, file_password, spec, mgmt_key, pin)
+        }
+        fn fido_pin_retries(&mut self, serial: u32) -> Result<u32, RotateError> {
+            self.inner.fido_pin_retries(serial)
+        }
+        fn fido_set_pin(&mut self, serial: u32, new_pin: &Zeroizing<String>) -> Result<(), RotateError> {
+            self.inner.fido_set_pin(serial, new_pin)
+        }
+        fn fido_change_pin(&mut self, serial: u32, old_pin: &Zeroizing<String>, new_pin: &Zeroizing<String>) -> Result<(), RotateError> {
+            self.inner.fido_change_pin(serial, old_pin, new_pin)
+        }
+        fn oath_device_id(&mut self, serial: u32) -> Result<String, RotateError> {
+            self.inner.oath_device_id(serial)
+        }
+        fn oath_has_key(&mut self, serial: u32) -> Result<bool, RotateError> {
+            self.inner.oath_has_key(serial)
+        }
+        fn oath_validate_key(&mut self, serial: u32, password: &Zeroizing<String>) -> Result<bool, RotateError> {
+            self.inner.oath_validate_key(serial, password)
+        }
+        fn oath_set_key(&mut self, serial: u32, current_password: Option<&Zeroizing<String>>, new_password: &Zeroizing<String>) -> Result<(), RotateError> {
+            self.inner.oath_set_key(serial, current_password, new_password)
+        }
+        fn oath_unset_key(&mut self, serial: u32, current_password: &Zeroizing<String>) -> Result<(), RotateError> {
+            self.inner.oath_unset_key(serial, current_password)
+        }
+        fn oath_list_accounts(&mut self, serial: u32, password: Option<&Zeroizing<String>>) -> Result<Vec<String>, RotateError> {
+            self.inner.oath_list_accounts(serial, password)
+        }
+        fn mgmt_set_enabled_apps(&mut self, serial: u32, usb_enabled: &[String], nfc_enabled: &[String]) -> Result<(), RotateError> {
+            self.inner.mgmt_set_enabled_apps(serial, usb_enabled, nfc_enabled)
+        }
+    }
+
+    #[test]
+    fn test_rotate_cert_restores_key_when_generate_key_fails_after_move() {
+        let mut hw = FaultInjectingHw {
+            inner: setup_device_with_cert((5, 7, 1), PivSlot::Auth9a),
+            fail_generate_key: true,
+            fail_self_signed: false,
+            fail_move_back: false,
+            fail_validate_import: false,
+        };
+        let mut state = RotateState::default();
+        let mut secrets = InMemorySecretStore::new();
+
+        let opts = CertRotateOptions {
+            serial: SERIAL,
+            slot: PivSlot::Auth9a,
+            mode: CertRotateMode::SelfSigned {
+                subject: Some("CN=FailGen".into()),
+                valid_days: 365,
+                algorithm: None,
+            },
+            pin: None,
+            mgmt_key: Some(Zeroizing::new(DEFAULT_MGMT_KEY.into())),
+            allow_irreversible: false,
+            dry_run: false,
+            now_rfc3339: NOW.into(),
+        };
+
+        let err = rotate_cert(&mut hw, &mut state, &mut secrets, opts).unwrap_err();
+        assert!(err.to_string().contains("keygen failed"));
+        assert!(hw.piv_occupied_retired_slots(SERIAL).unwrap().is_empty());
+        assert!(
+            hw.inner
+                .device(SERIAL)
+                .unwrap()
+                .piv_keys
+                .contains(&PivSlot::Auth9a.slot_id())
+        );
+        assert!(state.rotations.is_empty());
+    }
+
+    #[test]
+    fn test_rotate_cert_preserves_backup_and_records_recovery_when_slot_mutated() {
+        let mut hw = FaultInjectingHw {
+            inner: setup_device_with_cert((5, 7, 1), PivSlot::Auth9a),
+            fail_generate_key: false,
+            fail_self_signed: true,
+            fail_move_back: false,
+            fail_validate_import: false,
+        };
+        let mut state = RotateState::default();
+        let mut secrets = InMemorySecretStore::new();
+
+        let opts = CertRotateOptions {
+            serial: SERIAL,
+            slot: PivSlot::Auth9a,
+            mode: CertRotateMode::SelfSigned {
+                subject: Some("CN=FailCert".into()),
+                valid_days: 365,
+                algorithm: None,
+            },
+            pin: None,
+            mgmt_key: Some(Zeroizing::new(DEFAULT_MGMT_KEY.into())),
+            allow_irreversible: false,
+            dry_run: false,
+            now_rfc3339: NOW.into(),
+        };
+
+        let err = rotate_cert(&mut hw, &mut state, &mut secrets, opts).unwrap_err();
+        assert!(err.to_string().contains("0x82"));
+        assert_eq!(state.rotations.len(), 1);
+        let rec = &state.rotations[0];
+        assert_eq!(rec.retired_slot, Some(0x82));
+        assert!(rec.rollbackable);
+        assert_eq!(rec.status, RotationStatus::Pending);
+        assert_eq!(
+            secrets.get_rollback(&rec.id).unwrap().as_deref().map(String::as_str),
+            Some(OLD_CERT_PEM)
+        );
+    }
+
+    #[test]
+    fn test_rotate_cert_preserves_backup_when_move_back_fails() {
+        let mut hw = FaultInjectingHw {
+            inner: setup_device_with_cert((5, 7, 1), PivSlot::Auth9a),
+            fail_generate_key: true,
+            fail_self_signed: false,
+            fail_move_back: true,
+            fail_validate_import: false,
+        };
+        let mut state = RotateState::default();
+        let mut secrets = InMemorySecretStore::new();
+
+        let opts = CertRotateOptions {
+            serial: SERIAL,
+            slot: PivSlot::Auth9a,
+            mode: CertRotateMode::SelfSigned {
+                subject: Some("CN=FailMoveBack".into()),
+                valid_days: 365,
+                algorithm: None,
+            },
+            pin: None,
+            mgmt_key: Some(Zeroizing::new(DEFAULT_MGMT_KEY.into())),
+            allow_irreversible: false,
+            dry_run: false,
+            now_rfc3339: NOW.into(),
+        };
+
+        let err = rotate_cert(&mut hw, &mut state, &mut secrets, opts).unwrap_err();
+        assert!(err.to_string().contains("0x82"));
+        assert_eq!(state.rotations.len(), 1);
+        assert_eq!(state.rotations[0].retired_slot, Some(0x82));
+        assert!(
+            secrets
+                .get_rollback(&state.rotations[0].id)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn test_rotate_cert_prevalidates_csr_out_dir_and_import_before_move() {
+        let mut hw = setup_device_with_cert((5, 7, 1), PivSlot::Sig9c);
+        let mut state = RotateState::default();
+        let mut secrets = InMemorySecretStore::new();
+        let dir = tempfile::tempdir().unwrap();
+        let bad_csr_path = dir.path().join("missing-dir").join("sig9c.csr");
+
+        let csr_opts = CertRotateOptions {
+            serial: SERIAL,
+            slot: PivSlot::Sig9c,
+            mode: CertRotateMode::Csr {
+                subject: Some("CN=BadOut".into()),
+                algorithm: None,
+                out_path: Some(bad_csr_path),
+            },
+            pin: None,
+            mgmt_key: Some(Zeroizing::new(DEFAULT_MGMT_KEY.into())),
+            allow_irreversible: false,
+            dry_run: false,
+            now_rfc3339: NOW.into(),
+        };
+        assert!(rotate_cert(&mut hw, &mut state, &mut secrets, csr_opts).is_err());
+        assert!(hw.piv_occupied_retired_slots(SERIAL).unwrap().is_empty());
+
+        let import_path = dir.path().join("bad.p12");
+        std::fs::write(&import_path, b"not-a-valid-bundle").unwrap();
+        let mut validating_hw = FaultInjectingHw {
+            inner: hw,
+            fail_generate_key: false,
+            fail_self_signed: false,
+            fail_move_back: false,
+            fail_validate_import: true,
+        };
+        let import_opts = CertRotateOptions {
+            serial: SERIAL,
+            slot: PivSlot::Sig9c,
+            mode: CertRotateMode::Import {
+                input_path: import_path,
+                file_password: None,
+            },
+            pin: None,
+            mgmt_key: Some(Zeroizing::new(DEFAULT_MGMT_KEY.into())),
+            allow_irreversible: false,
+            dry_run: false,
+            now_rfc3339: NOW.into(),
+        };
+        assert!(rotate_cert(&mut validating_hw, &mut state, &mut secrets, import_opts).is_err());
+        assert!(validating_hw.piv_occupied_retired_slots(SERIAL).unwrap().is_empty());
         assert!(state.rotations.is_empty());
     }
 }
