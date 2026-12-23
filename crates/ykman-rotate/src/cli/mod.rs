@@ -59,15 +59,31 @@ fn resolve_target_serial(
 }
 
 fn resolve_piv_auth(
+    hw: &mut dyn HardwareOps,
     reader: &mut SecretInputReader,
     secrets: &dyn SecretStore,
     serial: u32,
     auth: &PivAuthArgs,
+    non_interactive: bool,
 ) -> Result<(Option<Zeroizing<String>>, Option<Zeroizing<String>>), RotateError> {
+    let any_pin_src = auth.pin_from_keyring || auth.pin_stdin || auth.pin_env.is_some();
+    let any_mgmt_src =
+        auth.mgmt_key_from_keyring || auth.mgmt_key_stdin || auth.mgmt_key_env.is_some();
+
+    let (prompt_pin, prompt_mgmt) = if !non_interactive && !any_pin_src && !any_mgmt_src {
+        match hw.piv_mgmt_key_info(serial) {
+            Ok(info) if info.pin_protected => (Some("PIV PIN"), None),
+            Ok(_) => (None, Some("PIV management key")),
+            Err(_) => (None, None),
+        }
+    } else {
+        (None, None)
+    };
+
     let pin = if auth.pin_from_keyring {
         secrets.get_current(serial, crate::core::hardware::SecretTarget::PivPin)?
     } else {
-        reader.resolve_optional(auth.pin_stdin, auth.pin_env.as_deref(), "PIV PIN", None)?
+        reader.resolve_optional(auth.pin_stdin, auth.pin_env.as_deref(), "PIV PIN", prompt_pin)?
     };
     let mgmt_key = if auth.mgmt_key_from_keyring {
         secrets.get_current(serial, crate::core::hardware::SecretTarget::PivMgmtKey)?
@@ -76,10 +92,107 @@ fn resolve_piv_auth(
             auth.mgmt_key_stdin,
             auth.mgmt_key_env.as_deref(),
             "PIV management key",
-            None,
+            prompt_mgmt,
         )?
     };
     Ok((pin, mgmt_key))
+}
+
+/// Validates and previews a `commit` operation without mutating hardware, secrets, or state.
+pub fn preview_commit(
+    state: &RotateState,
+    rotation_id: Option<&str>,
+    all: bool,
+    cleanup_retired_slot: bool,
+) -> Result<crate::core::rollback::CommitResult, RotateError> {
+    if rotation_id.is_some() && all {
+        return Err(RotateError::Usage(
+            "Cannot specify both a rotation ID and --all".into(),
+        ));
+    }
+    if rotation_id.is_none() && !all {
+        return Err(RotateError::Usage(
+            "Specify a rotation ID or --all to commit".into(),
+        ));
+    }
+
+    let indices: Vec<usize> = if let Some(id) = rotation_id {
+        let idx = state
+            .rotations
+            .iter()
+            .position(|r| r.id == id)
+            .ok_or_else(|| RotateError::Usage(format!("Rotation '{id}' not found")))?;
+        let status = state.rotations[idx].status;
+        if status != crate::core::store::RotationStatus::Pending {
+            return Err(RotateError::Usage(format!(
+                "Rotation '{id}' has status {status} and cannot be committed"
+            )));
+        }
+        vec![idx]
+    } else {
+        state
+            .rotations
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, r)| {
+                (r.status == crate::core::store::RotationStatus::Pending).then_some(idx)
+            })
+            .collect()
+    };
+
+    let committed_ids = indices
+        .iter()
+        .map(|&idx| state.rotations[idx].id.clone())
+        .collect();
+    let cleaned_retired_slots = if cleanup_retired_slot {
+        indices
+            .iter()
+            .filter_map(|&idx| state.rotations[idx].retired_slot)
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    Ok(crate::core::rollback::CommitResult {
+        committed_ids,
+        cleaned_retired_slots,
+    })
+}
+
+/// Validates and previews a `cert finish` operation without mutating hardware or state.
+pub fn preview_finish_csr(
+    state: &RotateState,
+    rotation_id: &str,
+) -> Result<crate::core::rotate_cert::CertRotateResult, RotateError> {
+    let rec = state
+        .rotations
+        .iter()
+        .find(|r| r.id == rotation_id)
+        .ok_or_else(|| RotateError::Usage(format!("Rotation '{rotation_id}' not found")))?;
+    let slot = rec.slot.ok_or_else(|| {
+        RotateError::StateCorrupt(format!("Rotation '{rotation_id}' is missing a PIV slot"))
+    })?;
+    if rec.status != crate::core::store::RotationStatus::PendingCsr {
+        return Err(RotateError::Usage(format!(
+            "Rotation '{rotation_id}' has status {} (expected pending-csr)",
+            rec.status
+        )));
+    }
+    Ok(crate::core::rotate_cert::CertRotateResult {
+        rotation_id: Some(rec.id.clone()),
+        serial: rec.serial,
+        slot,
+        status: Some(rec.status),
+        rollbackable: rec.rollbackable,
+        retired_slot: rec.retired_slot,
+        csr_pem: None,
+        dry_run: true,
+        message: format!(
+            "Dry run: would install signed certificate for rotation '{rotation_id}' on device {} slot {}",
+            rec.serial,
+            slot.as_str()
+        ),
+    })
 }
 
 #[cfg(feature = "hardware")]
@@ -171,7 +284,19 @@ fn dispatch_with_hw(
             output::print_secret_result(&res, json)?;
         }
         Command::Cert { command: cert_cmd } => {
-            dispatch_cert(cert_cmd, hw, state, secrets, reader, state_file, device_arg, dry_run, json, now)?;
+            dispatch_cert(
+                cert_cmd,
+                hw,
+                state,
+                secrets,
+                reader,
+                state_file,
+                device_arg,
+                dry_run,
+                json,
+                non_interactive,
+                now,
+            )?;
         }
         Command::Device {
             command: DeviceCommand::Register(args),
@@ -204,26 +329,46 @@ fn dispatch_with_hw(
             output::print_device_swap(&res, json)?;
         }
         Command::Rollback(args) => {
-            dispatch_rollback(args, hw, state, secrets, reader, state_file, device_arg, dry_run, json, now)?;
-        }
-        Command::Commit(args) => {
-            let hw_opt = if args.cleanup_retired_slot {
-                Some(&mut *hw)
-            } else {
-                None
-            };
-            let res = commit(
-                hw_opt,
+            dispatch_rollback(
+                args,
+                hw,
                 state,
                 secrets,
-                args.id.as_deref(),
-                args.all,
-                args.cleanup_retired_slot,
+                reader,
+                state_file,
+                device_arg,
+                dry_run,
+                json,
+                non_interactive,
                 now,
             )?;
-            if !dry_run {
+        }
+        Command::Commit(args) => {
+            let res = if dry_run {
+                preview_commit(
+                    state,
+                    args.id.as_deref(),
+                    args.all,
+                    args.cleanup_retired_slot,
+                )?
+            } else {
+                let hw_opt = if args.cleanup_retired_slot {
+                    Some(&mut *hw)
+                } else {
+                    None
+                };
+                let res = commit(
+                    hw_opt,
+                    state,
+                    secrets,
+                    args.id.as_deref(),
+                    args.all,
+                    args.cleanup_retired_slot,
+                    now,
+                )?;
                 save_state_atomic(state_file, state)?;
-            }
+                res
+            };
             output::print_commit_result(&res, json)?;
         }
         Command::Status
@@ -246,11 +391,17 @@ fn build_secret_options(
     let current = if args.current_from_keyring {
         None
     } else {
+        let prompt_label = format!("Current {}", args.target);
+        let prompt = if !args.current_stdin && args.current_env.is_none() && !non_interactive {
+            Some(prompt_label.as_str())
+        } else {
+            None
+        };
         reader.resolve_optional(
             args.current_stdin,
             args.current_env.as_deref(),
             &format!("current {}", args.target),
-            None,
+            prompt,
         )?
     };
 
@@ -303,12 +454,21 @@ fn dispatch_cert(
     device_arg: Option<&str>,
     dry_run: bool,
     json: bool,
+    non_interactive: bool,
     now: String,
 ) -> Result<(), RotateError> {
+    if let CertCommand::Finish(ref args) = cert_cmd
+        && dry_run
+    {
+        let res = preview_finish_csr(state, &args.rotation_id)?;
+        output::print_cert_result(&res, json)?;
+        return Ok(());
+    }
     let serial = resolve_target_serial(hw, state, device_arg)?;
     let res = match cert_cmd {
         CertCommand::SelfSigned(args) => {
-            let (pin, mgmt_key) = resolve_piv_auth(reader, secrets, serial, &args.auth)?;
+            let (pin, mgmt_key) =
+                resolve_piv_auth(hw, reader, secrets, serial, &args.auth, non_interactive)?;
             rotate_cert(
                 hw,
                 state,
@@ -330,7 +490,8 @@ fn dispatch_cert(
             )?
         }
         CertCommand::Csr(args) => {
-            let (pin, mgmt_key) = resolve_piv_auth(reader, secrets, serial, &args.auth)?;
+            let (pin, mgmt_key) =
+                resolve_piv_auth(hw, reader, secrets, serial, &args.auth, non_interactive)?;
             rotate_cert(
                 hw,
                 state,
@@ -352,12 +513,14 @@ fn dispatch_cert(
             )?
         }
         CertCommand::Finish(args) => {
-            let (pin, mgmt_key) = resolve_piv_auth(reader, secrets, serial, &args.auth)?;
+            let (pin, mgmt_key) =
+                resolve_piv_auth(hw, reader, secrets, serial, &args.auth, non_interactive)?;
             let cert_pem = fs::read_to_string(&args.cert)?;
             finish_csr(hw, state, &args.rotation_id, &cert_pem, mgmt_key, pin, now)?
         }
         CertCommand::Import(args) => {
-            let (pin, mgmt_key) = resolve_piv_auth(reader, secrets, serial, &args.auth)?;
+            let (pin, mgmt_key) =
+                resolve_piv_auth(hw, reader, secrets, serial, &args.auth, non_interactive)?;
             let file_password = reader.resolve_optional(
                 args.file_password_stdin,
                 args.file_password_env.as_deref(),
@@ -403,11 +566,12 @@ fn dispatch_rollback(
     device_arg: Option<&str>,
     dry_run: bool,
     json: bool,
+    non_interactive: bool,
     now: String,
 ) -> Result<(), RotateError> {
     let serial = resolve_target_serial(hw, state, device_arg).ok();
     let (piv_pin, piv_mgmt_key) = if let Some(s) = serial {
-        resolve_piv_auth(reader, secrets, s, &args.auth)?
+        resolve_piv_auth(hw, reader, secrets, s, &args.auth, non_interactive)?
     } else {
         let pin = reader.resolve_optional(
             args.auth.pin_stdin,
@@ -442,4 +606,107 @@ fn dispatch_rollback(
     }
     output::print_rollback_result(&res, json)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::hardware::PivSlot;
+    use crate::core::store::{RotationRecord, RotationStatus};
+
+    fn sample_state() -> RotateState {
+        RotateState {
+            rotations: vec![
+                RotationRecord {
+                    id: "rot-pending".into(),
+                    created_at: "2026-12-22T00:00:00Z".into(),
+                    updated_at: "2026-12-22T00:00:00Z".into(),
+                    serial: 12345678,
+                    target: "piv-cert".into(),
+                    slot: Some(PivSlot::Auth9a),
+                    status: RotationStatus::Pending,
+                    rollbackable: true,
+                    retired_slot: Some(0x82),
+                    csr_path: None,
+                    previous_active_serial: None,
+                    mirrored_usb_prev: None,
+                    mirrored_nfc_prev: None,
+                },
+                RotationRecord {
+                    id: "rot-csr".into(),
+                    created_at: "2026-12-22T00:00:00Z".into(),
+                    updated_at: "2026-12-22T00:00:00Z".into(),
+                    serial: 12345678,
+                    target: "piv-cert".into(),
+                    slot: Some(PivSlot::Sig9c),
+                    status: RotationStatus::PendingCsr,
+                    rollbackable: true,
+                    retired_slot: Some(0x83),
+                    csr_path: Some("req.csr".into()),
+                    previous_active_serial: None,
+                    mirrored_usb_prev: None,
+                    mirrored_nfc_prev: None,
+                },
+            ],
+            ..RotateState::default()
+        }
+    }
+
+    #[test]
+    fn test_preview_commit_does_not_mutate_state() {
+        let state = sample_state();
+        let res = preview_commit(&state, Some("rot-pending"), false, true).unwrap();
+        assert_eq!(res.committed_ids, vec!["rot-pending"]);
+        assert_eq!(res.cleaned_retired_slots, vec![0x82]);
+        assert_eq!(state.rotations[0].status, RotationStatus::Pending);
+
+        let all_res = preview_commit(&state, None, true, false).unwrap();
+        assert_eq!(all_res.committed_ids, vec!["rot-pending"]);
+        assert!(all_res.cleaned_retired_slots.is_empty());
+    }
+
+    #[test]
+    fn test_preview_finish_csr_does_not_mutate_state_and_checks_status() {
+        let state = sample_state();
+        let res = preview_finish_csr(&state, "rot-csr").unwrap();
+        assert!(res.dry_run);
+        assert_eq!(res.rotation_id.as_deref(), Some("rot-csr"));
+        assert_eq!(res.slot, PivSlot::Sig9c);
+        assert_eq!(res.status, Some(RotationStatus::PendingCsr));
+        assert_eq!(state.rotations[1].status, RotationStatus::PendingCsr);
+
+        let err = preview_finish_csr(&state, "rot-pending").unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+    }
+
+    #[test]
+    fn test_build_secret_options_non_interactive_does_not_prompt() {
+        let mut reader = SecretInputReader::new(true);
+        let args = SecretArgs {
+            target: crate::core::hardware::SecretTarget::PivPin,
+            current_stdin: false,
+            current_env: None,
+            current_from_keyring: false,
+            new_stdin: false,
+            new_env: None,
+            generate: true,
+            pin_stdin: false,
+            pin_env: None,
+            pin_from_keyring: false,
+            mgmt_key_type: None,
+            mgmt_key_touch: None,
+            force: false,
+        };
+        let opts = build_secret_options(
+            &mut reader,
+            12345678,
+            args,
+            true,
+            true,
+            "2026-12-22T00:00:00Z".into(),
+        )
+        .unwrap();
+        assert!(opts.current.is_none());
+        assert!(opts.generate);
+    }
 }

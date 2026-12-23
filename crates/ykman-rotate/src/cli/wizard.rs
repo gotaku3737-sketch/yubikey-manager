@@ -20,6 +20,23 @@ fn prompt_line(label: &str) -> Result<String, RotateError> {
     Ok(line.trim().to_string())
 }
 
+fn prompt_yes_no(label: &str, default_yes: bool) -> Result<bool, RotateError> {
+    let ans = prompt_line(label)?;
+    if ans.is_empty() {
+        return Ok(default_yes);
+    }
+    Ok(ans.eq_ignore_ascii_case("y") || ans.eq_ignore_ascii_case("yes"))
+}
+
+fn prompt_piv_auth_source() -> Result<PivAuthArgs, RotateError> {
+    let use_keyring = prompt_yes_no("Use PIV credentials from OS keyring? [y/N]", false)?;
+    Ok(PivAuthArgs {
+        pin_from_keyring: use_keyring,
+        mgmt_key_from_keyring: use_keyring,
+        ..PivAuthArgs::default()
+    })
+}
+
 /// Prompts the user interactively to build a [`Cli`] command selection.
 ///
 /// Refuses with [`RotateError::MissingInput`] (exit code `2`) when `--non-interactive`
@@ -51,15 +68,14 @@ pub fn run_wizard(base: &Cli) -> Result<Command, RotateError> {
                 "Target (piv-pin, piv-puk, piv-mgmt-key, fido-pin, oath-password)",
             )?;
             let target = SecretTarget::from_str(&target_str)?;
-            let gen_choice = prompt_line("Generate a new random secret? [Y/n]")?;
-            let generate = gen_choice.is_empty()
-                || gen_choice.eq_ignore_ascii_case("y")
-                || gen_choice.eq_ignore_ascii_case("yes");
+            let current_from_keyring =
+                prompt_yes_no("Use current secret from OS keyring? [y/N]", false)?;
+            let generate = prompt_yes_no("Generate a new random secret? [Y/n]", true)?;
             Ok(Command::Secret(SecretArgs {
                 target,
                 current_stdin: false,
                 current_env: None,
-                current_from_keyring: false,
+                current_from_keyring,
                 new_stdin: false,
                 new_env: None,
                 generate,
@@ -83,6 +99,7 @@ pub fn run_wizard(base: &Cli) -> Result<Command, RotateError> {
                     } else {
                         Some(subject)
                     };
+                    let auth = prompt_piv_auth_source()?;
                     Ok(Command::Cert {
                         command: CertCommand::SelfSigned(CertSelfSignedArgs {
                             slot,
@@ -90,12 +107,13 @@ pub fn run_wizard(base: &Cli) -> Result<Command, RotateError> {
                             valid_days: 365,
                             algorithm: None,
                             allow_irreversible: false,
-                            auth: PivAuthArgs::default(),
+                            auth,
                         }),
                     })
                 }
                 "import" => {
                     let path = prompt_line("Path to PEM/PKCS#12 file")?;
+                    let auth = prompt_piv_auth_source()?;
                     Ok(Command::Cert {
                         command: CertCommand::Import(CertImportArgs {
                             slot,
@@ -103,7 +121,7 @@ pub fn run_wizard(base: &Cli) -> Result<Command, RotateError> {
                             file_password_stdin: false,
                             file_password_env: None,
                             allow_irreversible: false,
-                            auth: PivAuthArgs::default(),
+                            auth,
                         }),
                     })
                 }
@@ -152,10 +170,11 @@ pub fn run_wizard(base: &Cli) -> Result<Command, RotateError> {
         }
         "4" => {
             let id = prompt_line("Rotation ID (blank for most recent pending)")?;
+            let auth = prompt_piv_auth_source()?;
             Ok(Command::Rollback(RollbackArgs {
                 id: if id.is_empty() { None } else { Some(id) },
                 force: false,
-                auth: PivAuthArgs::default(),
+                auth,
             }))
         }
         "5" => {
