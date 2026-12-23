@@ -68,8 +68,19 @@ pub fn run_wizard(base: &Cli) -> Result<Command, RotateError> {
                 "Target (piv-pin, piv-puk, piv-mgmt-key, fido-pin, oath-password)",
             )?;
             let target = SecretTarget::from_str(&target_str)?;
-            let current_from_keyring =
-                prompt_yes_no("Use current secret from OS keyring? [y/N]", false)?;
+            let pin_from_keyring = if target == SecretTarget::PivMgmtKey {
+                prompt_yes_no(
+                    "Use PIV PIN from OS keyring for PIN-protected management key? [y/N]",
+                    false,
+                )?
+            } else {
+                false
+            };
+            let current_from_keyring = if pin_from_keyring {
+                false
+            } else {
+                prompt_yes_no("Use current secret from OS keyring? [y/N]", false)?
+            };
             let generate = prompt_yes_no("Generate a new random secret? [Y/n]", true)?;
             Ok(Command::Secret(SecretArgs {
                 target,
@@ -81,7 +92,7 @@ pub fn run_wizard(base: &Cli) -> Result<Command, RotateError> {
                 generate,
                 pin_stdin: false,
                 pin_env: None,
-                pin_from_keyring: false,
+                pin_from_keyring,
                 mgmt_key_type: None,
                 mgmt_key_touch: None,
                 force: false,

@@ -58,6 +58,24 @@ fn resolve_target_serial(
     }
 }
 
+fn selected_rollback_needs_piv_auth(state: &RotateState, rotation_id: Option<&str>) -> bool {
+    let rec = if let Some(id) = rotation_id {
+        state.rotations.iter().find(|r| r.id == id)
+    } else {
+        state.rotations.iter().rev().find(|r| {
+            matches!(
+                r.status,
+                crate::core::store::RotationStatus::Pending
+                    | crate::core::store::RotationStatus::PendingCsr
+            )
+        })
+    };
+    matches!(
+        rec.map(|r| r.target.as_str()),
+        Some("piv-cert" | "piv-mgmt-key")
+    )
+}
+
 fn resolve_piv_auth(
     hw: &mut dyn HardwareOps,
     reader: &mut SecretInputReader,
@@ -276,7 +294,8 @@ fn dispatch_with_hw(
     match command {
         Command::Secret(args) => {
             let serial = resolve_target_serial(hw, state, device_arg)?;
-            let opts = build_secret_options(reader, serial, args, dry_run, non_interactive, now)?;
+            let opts =
+                build_secret_options(hw, secrets, reader, serial, args, dry_run, non_interactive, now)?;
             let res = rotate_secret(hw, state, secrets, opts)?;
             if !dry_run {
                 save_state_atomic(state_file, state)?;
@@ -381,6 +400,8 @@ fn dispatch_with_hw(
 }
 
 fn build_secret_options(
+    hw: &mut dyn HardwareOps,
+    secrets: &dyn SecretStore,
     reader: &mut SecretInputReader,
     serial: u32,
     args: SecretArgs,
@@ -388,15 +409,43 @@ fn build_secret_options(
     non_interactive: bool,
     now_rfc3339: String,
 ) -> Result<SecretRotateOptions, RotateError> {
+    use crate::core::hardware::SecretTarget;
+
+    let current_src_present =
+        args.current_from_keyring || args.current_stdin || args.current_env.is_some();
+    let pin_src_present = args.pin_from_keyring || args.pin_stdin || args.pin_env.is_some();
+
+    let (should_prompt_current, should_prompt_pin) = if non_interactive || current_src_present {
+        (false, false)
+    } else {
+        match args.target {
+            SecretTarget::PivPin | SecretTarget::PivPuk => (true, false),
+            SecretTarget::PivMgmtKey => {
+                if pin_src_present {
+                    (false, false)
+                } else {
+                    match hw.piv_mgmt_key_info(serial) {
+                        Ok(info) if info.pin_protected => (false, true),
+                        _ => (true, false),
+                    }
+                }
+            }
+            SecretTarget::FidoPin => {
+                let pin_set = hw.snapshot(serial).map(|s| s.fido_pin_set).unwrap_or(true);
+                (pin_set, false)
+            }
+            SecretTarget::OathPassword => {
+                let has_key = hw.oath_has_key(serial).unwrap_or(true);
+                (has_key, false)
+            }
+        }
+    };
+
     let current = if args.current_from_keyring {
         None
     } else {
         let prompt_label = format!("Current {}", args.target);
-        let prompt = if !args.current_stdin && args.current_env.is_none() && !non_interactive {
-            Some(prompt_label.as_str())
-        } else {
-            None
-        };
+        let prompt = should_prompt_current.then_some(prompt_label.as_str());
         reader.resolve_optional(
             args.current_stdin,
             args.current_env.as_deref(),
@@ -422,9 +471,10 @@ fn build_secret_options(
     };
 
     let piv_pin_for_protected = if args.pin_from_keyring {
-        None
+        secrets.get_current(serial, SecretTarget::PivPin)?
     } else {
-        reader.resolve_optional(args.pin_stdin, args.pin_env.as_deref(), "PIV PIN", None)?
+        let prompt = should_prompt_pin.then_some("PIV PIN");
+        reader.resolve_optional(args.pin_stdin, args.pin_env.as_deref(), "PIV PIN", prompt)?
     };
 
     Ok(SecretRotateOptions {
@@ -467,8 +517,11 @@ fn dispatch_cert(
     let serial = resolve_target_serial(hw, state, device_arg)?;
     let res = match cert_cmd {
         CertCommand::SelfSigned(args) => {
-            let (pin, mgmt_key) =
-                resolve_piv_auth(hw, reader, secrets, serial, &args.auth, non_interactive)?;
+            let (pin, mgmt_key) = if dry_run {
+                (None, None)
+            } else {
+                resolve_piv_auth(hw, reader, secrets, serial, &args.auth, non_interactive)?
+            };
             rotate_cert(
                 hw,
                 state,
@@ -490,8 +543,11 @@ fn dispatch_cert(
             )?
         }
         CertCommand::Csr(args) => {
-            let (pin, mgmt_key) =
-                resolve_piv_auth(hw, reader, secrets, serial, &args.auth, non_interactive)?;
+            let (pin, mgmt_key) = if dry_run {
+                (None, None)
+            } else {
+                resolve_piv_auth(hw, reader, secrets, serial, &args.auth, non_interactive)?
+            };
             rotate_cert(
                 hw,
                 state,
@@ -519,8 +575,11 @@ fn dispatch_cert(
             finish_csr(hw, state, &args.rotation_id, &cert_pem, mgmt_key, pin, now)?
         }
         CertCommand::Import(args) => {
-            let (pin, mgmt_key) =
-                resolve_piv_auth(hw, reader, secrets, serial, &args.auth, non_interactive)?;
+            let (pin, mgmt_key) = if dry_run {
+                (None, None)
+            } else {
+                resolve_piv_auth(hw, reader, secrets, serial, &args.auth, non_interactive)?
+            };
             let file_password = reader.resolve_optional(
                 args.file_password_stdin,
                 args.file_password_env.as_deref(),
@@ -569,24 +628,29 @@ fn dispatch_rollback(
     non_interactive: bool,
     now: String,
 ) -> Result<(), RotateError> {
-    let serial = resolve_target_serial(hw, state, device_arg).ok();
-    let (piv_pin, piv_mgmt_key) = if let Some(s) = serial {
-        resolve_piv_auth(hw, reader, secrets, s, &args.auth, non_interactive)?
-    } else {
-        let pin = reader.resolve_optional(
-            args.auth.pin_stdin,
-            args.auth.pin_env.as_deref(),
-            "PIV PIN",
-            None,
-        )?;
-        let mgmt_key = reader.resolve_optional(
-            args.auth.mgmt_key_stdin,
-            args.auth.mgmt_key_env.as_deref(),
-            "PIV management key",
-            None,
-        )?;
-        (pin, mgmt_key)
-    };
+    let (piv_pin, piv_mgmt_key) =
+        if !dry_run && selected_rollback_needs_piv_auth(state, args.id.as_deref()) {
+            let serial = resolve_target_serial(hw, state, device_arg).ok();
+            if let Some(s) = serial {
+                resolve_piv_auth(hw, reader, secrets, s, &args.auth, non_interactive)?
+            } else {
+                let pin = reader.resolve_optional(
+                    args.auth.pin_stdin,
+                    args.auth.pin_env.as_deref(),
+                    "PIV PIN",
+                    None,
+                )?;
+                let mgmt_key = reader.resolve_optional(
+                    args.auth.mgmt_key_stdin,
+                    args.auth.mgmt_key_env.as_deref(),
+                    "PIV management key",
+                    None,
+                )?;
+                (pin, mgmt_key)
+            }
+        } else {
+            (None, None)
+        };
 
     let res = rollback(
         hw,
@@ -680,7 +744,34 @@ mod tests {
     }
 
     #[test]
+    fn test_selected_rollback_needs_piv_auth() {
+        let mut state = sample_state();
+        assert!(selected_rollback_needs_piv_auth(&state, Some("rot-pending")));
+        assert!(selected_rollback_needs_piv_auth(&state, None));
+
+        state.rotations.push(RotationRecord {
+            id: "rot-fido".into(),
+            created_at: "2026-12-22T00:00:00Z".into(),
+            updated_at: "2026-12-22T00:00:00Z".into(),
+            serial: 12345678,
+            target: "fido-pin".into(),
+            slot: None,
+            status: RotationStatus::Pending,
+            rollbackable: true,
+            retired_slot: None,
+            csr_path: None,
+            previous_active_serial: None,
+            mirrored_usb_prev: None,
+            mirrored_nfc_prev: None,
+        });
+        assert!(!selected_rollback_needs_piv_auth(&state, Some("rot-fido")));
+        assert!(!selected_rollback_needs_piv_auth(&state, None));
+    }
+
+    #[test]
     fn test_build_secret_options_non_interactive_does_not_prompt() {
+        let mut hw = crate::core::hardware::MockHardwareOps::default();
+        let secrets = crate::core::store::InMemorySecretStore::new();
         let mut reader = SecretInputReader::new(true);
         let args = SecretArgs {
             target: crate::core::hardware::SecretTarget::PivPin,
@@ -698,6 +789,8 @@ mod tests {
             force: false,
         };
         let opts = build_secret_options(
+            &mut hw,
+            &secrets,
             &mut reader,
             12345678,
             args,
@@ -708,5 +801,51 @@ mod tests {
         .unwrap();
         assert!(opts.current.is_none());
         assert!(opts.generate);
+    }
+
+    #[test]
+    fn test_build_secret_options_pin_from_keyring_loads_piv_pin() {
+        use crate::core::hardware::SecretTarget;
+        let mut hw = crate::core::hardware::MockHardwareOps::default();
+        let mut secrets = crate::core::store::InMemorySecretStore::new();
+        secrets
+            .set_current(
+                12345678,
+                SecretTarget::PivPin,
+                &Zeroizing::new("654321".into()),
+            )
+            .unwrap();
+        let mut reader = SecretInputReader::new(false);
+        let args = SecretArgs {
+            target: SecretTarget::PivMgmtKey,
+            current_stdin: false,
+            current_env: None,
+            current_from_keyring: false,
+            new_stdin: false,
+            new_env: None,
+            generate: true,
+            pin_stdin: false,
+            pin_env: None,
+            pin_from_keyring: true,
+            mgmt_key_type: None,
+            mgmt_key_touch: None,
+            force: false,
+        };
+        let opts = build_secret_options(
+            &mut hw,
+            &secrets,
+            &mut reader,
+            12345678,
+            args,
+            true,
+            false,
+            "2026-12-22T00:00:00Z".into(),
+        )
+        .unwrap();
+        assert!(opts.current.is_none());
+        assert_eq!(
+            opts.piv_pin_for_protected.as_deref().map(String::as_str),
+            Some("654321")
+        );
     }
 }
